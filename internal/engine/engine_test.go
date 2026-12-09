@@ -1,0 +1,356 @@
+package engine
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"awsched/internal/provider"
+	"awsched/internal/runner"
+	"awsched/internal/store"
+)
+
+var jakarta = time.FixedZone("WIB", 7*3600)
+
+func at(hhmmss string) time.Time {
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", "2026-11-03 "+hhmmss, jakarta)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+type harness struct {
+	t     *testing.T
+	st    *store.Store
+	e     *Engine
+	now   time.Time
+	calls atomic.Int32
+	reply runner.Result
+}
+
+const okEvents = `{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}
+{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}`
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	settings, err := st.LoadSettings(store.Settings{
+		Times: "07:59,13:00", TZ: "Asia/Jakarta", CatchUp: 60, Timeout: 90,
+		Concurrency: 4, Jitter: 0, Prompt: "Reply only OK.", Effort: "low",
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := BuildConfig(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{t: t, st: st, e: New(st, dir, cfg), now: at("12:00:00")}
+	h.reply = runner.Result{Lines: strings.Split(okEvents, "\n"), Duration: time.Second}
+	h.e.Now = func() time.Time { return h.now }
+	h.e.RunCLI = func(context.Context, []string, []string, string, time.Duration, int) runner.Result {
+		h.calls.Add(1)
+		return h.reply
+	}
+	return h
+}
+
+func (h *harness) account(id string, withAuth bool) {
+	h.t.Helper()
+	if err := h.st.CreateAccount(store.Account{ID: id, Provider: "codex", Model: "m", Effort: "low", Enabled: true}); err != nil {
+		h.t.Fatal(err)
+	}
+	if withAuth {
+		h.login(id)
+	}
+}
+
+func (h *harness) login(id string) {
+	h.t.Helper()
+	spec, _ := provider.Get("codex")
+	if err := provider.WriteAuth(spec, h.e.AccountDir(id), []byte(`{"tokens":{"a":"b"}}`)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) step(id, when string, manual bool) int {
+	h.now = at(when)
+	return h.e.Step(context.Background(), id, manual)
+}
+
+func (h *harness) state(id string) store.State {
+	h.t.Helper()
+	st, err := h.st.GetState(id)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return st
+}
+
+func (h *harness) problem(id, when string) string {
+	h.t.Helper()
+	a, _ := h.st.GetAccount(id)
+	return AccountProblem(a, h.state(id), h.e.Config(), h.e.DataDir, at(when))
+}
+
+func TestRestartInsideGraceRunsOnceAndKeepsClaim(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	if code := h.step("a", "13:00:01", false); code != 0 || h.calls.Load() != 1 {
+		t.Fatalf("first step code=%d calls=%d", code, h.calls.Load())
+	}
+	// A fresh engine over the same database models a restart.
+	e2 := New(h.st, h.e.DataDir, h.e.Config())
+	e2.Now = func() time.Time { return at("13:00:20") }
+	e2.RunCLI = h.e.RunCLI
+	if code := e2.Step(context.Background(), "a", false); code != 0 || h.calls.Load() != 1 {
+		t.Fatalf("restart replayed the slot: code=%d calls=%d", code, h.calls.Load())
+	}
+	if got := h.state("a").LastSuccessSlot; got != at("13:00:00").Format(time.RFC3339) {
+		t.Fatalf("last_success_slot=%q", got)
+	}
+}
+
+func TestFreshStartOutsideGraceWaitsForNextSlot(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "14:00:00", false)
+	if h.calls.Load() != 0 {
+		t.Fatal("request sent outside the catch-up window")
+	}
+	if p := h.problem("a", "14:00:00"); p != "" {
+		t.Fatalf("fresh install should be healthy, got %q", p)
+	}
+}
+
+func TestLateRestartRecordsMissAndManualDoesNotHideIt(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "07:58:00", false) // starts tracking just before 07:59
+	h.step("a", "13:01:01", false) // 13:00 slot is 61s old
+	if st := h.state("a"); st.SlotOK == nil || *st.SlotOK {
+		t.Fatalf("miss not recorded: %+v", st)
+	}
+	if h.calls.Load() != 0 {
+		t.Fatalf("a missed slot must not be replayed, calls=%d", h.calls.Load())
+	}
+	before := h.calls.Load()
+	h.step("a", "13:01:30", true) // manual outside grace is an extra request
+	if h.calls.Load() != before+1 {
+		t.Fatal("manual run should send")
+	}
+	if p := h.problem("a", "13:05:00"); !strings.Contains(p, "Missed scheduled slot") {
+		t.Fatalf("manual success hid the miss: %q", p)
+	}
+}
+
+func TestFailedSlotIsNotRetriedAndNextSuccessHeals(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.reply = runner.Result{Err: "exit status 1", Lines: []string{"boom"}}
+	if code := h.step("a", "07:59:01", false); code != 1 {
+		t.Fatalf("code=%d", code)
+	}
+	h.step("a", "07:59:10", false)
+	if h.calls.Load() != 1 {
+		t.Fatalf("failed slot was retried: %d calls", h.calls.Load())
+	}
+	if p := h.problem("a", "08:30:00"); p != "exit status 1" {
+		t.Fatalf("problem=%q", p)
+	}
+	h.reply = runner.Result{Lines: strings.Split(okEvents, "\n")}
+	h.step("a", "13:00:02", false)
+	if p := h.problem("a", "13:00:30"); p != "" {
+		t.Fatalf("next success did not heal: %q", p)
+	}
+	runs, _ := h.st.ListRuns("a", 10)
+	if len(runs) != 2 || runs[1].OK || runs[1].Tail != "boom" {
+		t.Fatalf("history wrong: %+v", runs)
+	}
+}
+
+func TestInterruptedClaimIsNotReplayed(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "07:58:00", false)
+	st := h.state("a")
+	st.LastSlot = at("07:59:00").Format(time.RFC3339)
+	st.RunningStarted, st.RunningSlot = at("07:59:01").Format(time.RFC3339), st.LastSlot
+	if err := h.st.SaveState(st); err != nil {
+		t.Fatal(err)
+	}
+	h.step("a", "07:59:20", false)
+	if h.calls.Load() != 0 {
+		t.Fatal("interrupted claim was replayed")
+	}
+	if p := h.problem("a", "07:59:30"); !strings.Contains(p, "interrupted") {
+		t.Fatalf("problem=%q", p)
+	}
+}
+
+func TestManualClaimsDueSlotAndSchedulerDoesNotDuplicate(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "07:58:00", false)
+	if code := h.step("a", "07:59:10", true); code != 0 {
+		t.Fatalf("manual code=%d", code)
+	}
+	h.step("a", "07:59:20", false)
+	if code := h.step("a", "07:59:30", true); code != 75 {
+		t.Fatalf("second manual in grace should be refused, got %d", code)
+	}
+	if h.calls.Load() != 1 {
+		t.Fatalf("calls=%d", h.calls.Load())
+	}
+}
+
+func TestMissingAuthWaitsAndLoginWithinGraceRecovers(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", false)
+	if code := h.step("a", "07:59:05", false); code != 1 || h.calls.Load() != 0 {
+		t.Fatalf("code=%d calls=%d", code, h.calls.Load())
+	}
+	if !strings.Contains(h.problem("a", "07:59:06"), "credentials missing") {
+		t.Fatal("auth problem not reported")
+	}
+	h.login("a")
+	h.step("a", "07:59:30", false)
+	if h.calls.Load() != 1 {
+		t.Fatal("slot should run once credentials appear inside the grace window")
+	}
+}
+
+func TestClockRollbackDoesNotReplayOlderSlot(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "13:00:01", false)
+	h.step("a", "07:59:30", false) // clock moved back a day-part
+	h.step("a", "13:00:10", false)
+	if h.calls.Load() != 1 {
+		t.Fatalf("calls=%d", h.calls.Load())
+	}
+}
+
+func TestSuccessfulExitWithoutModelResultIsFailure(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.reply = runner.Result{Lines: []string{`{"type":"thread.started"}`}}
+	if code := h.step("a", "07:59:01", false); code != 1 {
+		t.Fatalf("code=%d", code)
+	}
+	if p := h.problem("a", "08:00:00"); !strings.Contains(p, "Invalid CLI result") {
+		t.Fatalf("problem=%q", p)
+	}
+}
+
+func TestAccountsAreIndependent(t *testing.T) {
+	h := newHarness(t)
+	h.account("good", true)
+	h.account("bad", false)
+	h.step("good", "07:59:01", false)
+	h.step("bad", "07:59:01", false)
+	if h.problem("good", "07:59:30") != "" {
+		t.Fatal("healthy account affected by a sibling")
+	}
+	if h.problem("bad", "07:59:30") == "" {
+		t.Fatal("account without credentials reported healthy")
+	}
+	problems, enabled, err := Health(h.st, h.e.DataDir, h.e.Config(), at("07:59:30"))
+	if err != nil || enabled != 2 || len(problems) != 1 || problems[0].ID != "bad" {
+		t.Fatalf("aggregate wrong: %v %d %v", problems, enabled, err)
+	}
+}
+
+func TestHealthDetectsUnprocessedDueSlot(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "07:59:00", false)
+	if p := h.problem("a", "14:00:00"); !strings.Contains(p, "no successful completion") {
+		t.Fatalf("problem=%q", p)
+	}
+}
+
+func TestScheduleChangeRestartsTrackingButKeepsHistory(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "13:00:01", false)
+	s := h.e.Config().Settings
+	s.Times = "13:00,18:00"
+	if err := h.e.SetConfig(s); err != nil {
+		t.Fatal(err)
+	}
+	h.step("a", "13:00:30", false)
+	if h.calls.Load() != 1 {
+		t.Fatalf("slot replayed after schedule edit: %d", h.calls.Load())
+	}
+}
+
+func TestConcurrentStepsOnOneAccountSendOnce(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.now = at("07:59:01")
+	release := make(chan struct{})
+	started := make(chan struct{}, 2)
+	h.e.RunCLI = func(context.Context, []string, []string, string, time.Duration, int) runner.Result {
+		h.calls.Add(1)
+		started <- struct{}{}
+		<-release
+		return h.reply
+	}
+	first := make(chan int)
+	go func() { first <- h.e.Step(context.Background(), "a", false) }()
+	<-started
+	if code := h.e.Step(context.Background(), "a", true); code != 75 {
+		t.Fatalf("overlapping manual run should be refused, got %d", code)
+	}
+	close(release)
+	if code := <-first; code != 0 || h.calls.Load() != 1 {
+		t.Fatalf("code=%d calls=%d", code, h.calls.Load())
+	}
+}
+
+func TestLoopRunsEachAccountOncePerSlotThenStops(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.account("b", true)
+	h.now = at("07:59:02")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { h.e.Run(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for h.calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	h.e.Wake() // another tick inside the same slot must not resend
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not stop")
+	}
+	if h.calls.Load() != 2 {
+		t.Fatalf("calls=%d, want one per account", h.calls.Load())
+	}
+}
+
+func TestShutdownDuringRequestIsAFailureNotASuccess(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.reply = runner.Result{Err: "shutdown"}
+	if code := h.step("a", "07:59:01", false); code != 1 {
+		t.Fatalf("code=%d", code)
+	}
+	if st := h.state("a"); st.LastSuccessSlot != "" || st.Running() {
+		t.Fatalf("state after shutdown: %+v", st)
+	}
+}
