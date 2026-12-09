@@ -27,13 +27,18 @@ container tidak dapat menimpa binary.
 ## Menjalankan
 
 Repo ini hanya berisi kode dan `Dockerfile`. `compose.yaml` dan `.env.example`
-ada di stack `docker-stacks/ai-window-scheduler`, yang membangun image dari repo
-ini (`../../ai-window-scheduler`, sehingga kedua repo harus bersebelahan).
+ada di stack `docker-stacks/ai-window-scheduler` dan hanya **menjalankan** image;
+compose tidak membangunnya. Bangun image di repo ini dulu, dengan tag yang sama
+dengan `AI_WINDOW_SCHEDULER_IMAGE` (default `ai-window-scheduler:local`):
 
 ```sh
-cd docker-stacks/ai-window-scheduler
+# di repo ini
+docker build -t ai-window-scheduler:local .
+
+# di stack
+cd ../docker-stacks/ai-window-scheduler
 cp .env.example .env           # opsional
-docker compose up -d --build
+docker compose up -d
 docker compose exec scheduler cat /data/admin-token   # bila ADMIN_TOKEN tidak diisi
 ```
 
@@ -188,7 +193,14 @@ Pengembangan dari repo ini, tanpa login atau request model:
 
 ```sh
 go vet ./... && go test ./...
+```
+
+Setelah mengubah kode atau `ARG` versi CLI, bangun ulang image di repo ini lalu
+buat ulang container dari direktori stack (compose tidak membangun image):
+
+```sh
 docker build -t ai-window-scheduler:local .
+cd ../docker-stacks/ai-window-scheduler && docker compose up -d
 ```
 
 Tag versi CLI dipatok sebagai `ARG` di `Dockerfile` (`CODEX_VERSION`/`SHA256`,
