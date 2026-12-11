@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -9,7 +11,6 @@ import (
 	"time"
 
 	"awsched/internal/provider"
-	"awsched/internal/runner"
 	"awsched/internal/store"
 )
 
@@ -24,16 +25,17 @@ func at(hhmmss string) time.Time {
 }
 
 type harness struct {
-	t     *testing.T
-	st    *store.Store
-	e     *Engine
-	now   time.Time
-	calls atomic.Int32
-	reply runner.Result
+	t      *testing.T
+	st     *store.Store
+	e      *Engine
+	now    time.Time
+	calls  atomic.Int32
+	status int
+	body   string
 }
 
-const okEvents = `{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}
-{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}`
+const okEvents = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n" +
+	"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":5}}}\n\n"
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
@@ -55,13 +57,17 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	h := &harness{t: t, st: st, e: New(st, dir, cfg), now: at("12:00:00")}
-	h.reply = runner.Result{Lines: strings.Split(okEvents, "\n"), Duration: time.Second}
+	h.status, h.body = 200, okEvents
 	h.e.Now = func() time.Time { return h.now }
-	h.e.RunCLI = func(context.Context, []string, []string, string, time.Duration, int) runner.Result {
+	h.e.ProviderHTTP.Transport = nativeTransport(func(*http.Request) (*http.Response, error) {
 		h.calls.Add(1)
-		return h.reply
-	}
+		return h.response()
+	})
 	return h
+}
+
+func (h *harness) response() (*http.Response, error) {
+	return &http.Response{StatusCode: h.status, Body: io.NopCloser(strings.NewReader(h.body))}, nil
 }
 
 func (h *harness) account(id string, withAuth bool) {
@@ -76,8 +82,7 @@ func (h *harness) account(id string, withAuth bool) {
 
 func (h *harness) login(id string) {
 	h.t.Helper()
-	spec, _ := provider.Get("codex")
-	if err := provider.WriteAuth(spec, h.e.AccountDir(id), []byte(`{"tokens":{"a":"b"}}`)); err != nil {
+	if err := provider.ImportCredentials(h.t.Context(), h.e.DataDir, id, "codex", strings.NewReader(`{"OPENAI_API_KEY":"sk-test"}`)); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -111,7 +116,7 @@ func TestRestartInsideGraceRunsOnceAndKeepsClaim(t *testing.T) {
 	// A fresh engine over the same database models a restart.
 	e2 := New(h.st, h.e.DataDir, h.e.Config())
 	e2.Now = func() time.Time { return at("13:00:20") }
-	e2.RunCLI = h.e.RunCLI
+	e2.ProviderHTTP = h.e.ProviderHTTP
 	if code := e2.Step(context.Background(), "a", false); code != 0 || h.calls.Load() != 1 {
 		t.Fatalf("restart replayed the slot: code=%d calls=%d", code, h.calls.Load())
 	}
@@ -156,7 +161,7 @@ func TestLateRestartRecordsMissAndManualDoesNotHideIt(t *testing.T) {
 func TestFailedSlotIsNotRetriedAndNextSuccessHeals(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.reply = runner.Result{Err: "exit status 1", Lines: []string{"boom"}}
+	h.status, h.body = 503, `{"error":"upstream private data"}`
 	if code := h.step("a", "07:59:01", false); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
@@ -164,16 +169,16 @@ func TestFailedSlotIsNotRetriedAndNextSuccessHeals(t *testing.T) {
 	if h.calls.Load() != 1 {
 		t.Fatalf("failed slot was retried: %d calls", h.calls.Load())
 	}
-	if p := h.problem("a", "08:30:00"); p != "exit status 1" {
+	if p := h.problem("a", "08:30:00"); p != "provider returned HTTP 503" {
 		t.Fatalf("problem=%q", p)
 	}
-	h.reply = runner.Result{Lines: strings.Split(okEvents, "\n")}
+	h.status, h.body = 200, okEvents
 	h.step("a", "13:00:02", false)
 	if p := h.problem("a", "13:00:30"); p != "" {
 		t.Fatalf("next success did not heal: %q", p)
 	}
 	runs, _ := h.st.ListRuns("a", 10)
-	if len(runs) != 2 || runs[1].OK || runs[1].Tail != "boom" {
+	if len(runs) != 2 || runs[1].OK || runs[1].Error != "provider returned HTTP 503" || runs[1].Tail != "" {
 		t.Fatalf("history wrong: %+v", runs)
 	}
 }
@@ -240,14 +245,14 @@ func TestClockRollbackDoesNotReplayOlderSlot(t *testing.T) {
 	}
 }
 
-func TestSuccessfulExitWithoutModelResultIsFailure(t *testing.T) {
+func TestSuccessfulHTTPWithoutModelResultIsFailure(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.reply = runner.Result{Lines: []string{`{"type":"thread.started"}`}}
+	h.body = "data: {\"type\":\"response.created\"}\n\n"
 	if code := h.step("a", "07:59:01", false); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
-	if p := h.problem("a", "08:00:00"); !strings.Contains(p, "Invalid CLI result") {
+	if p := h.problem("a", "08:00:00"); !strings.Contains(p, "without a completed response") {
 		t.Fatalf("problem=%q", p)
 	}
 }
@@ -300,12 +305,12 @@ func TestConcurrentStepsOnOneAccountSendOnce(t *testing.T) {
 	h.now = at("07:59:01")
 	release := make(chan struct{})
 	started := make(chan struct{}, 2)
-	h.e.RunCLI = func(context.Context, []string, []string, string, time.Duration, int) runner.Result {
+	h.e.ProviderHTTP.Transport = nativeTransport(func(*http.Request) (*http.Response, error) {
 		h.calls.Add(1)
 		started <- struct{}{}
 		<-release
-		return h.reply
-	}
+		return h.response()
+	})
 	first := make(chan int)
 	go func() { first <- h.e.Step(context.Background(), "a", false) }()
 	<-started
@@ -346,8 +351,14 @@ func TestLoopRunsEachAccountOncePerSlotThenStops(t *testing.T) {
 func TestShutdownDuringRequestIsAFailureNotASuccess(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.reply = runner.Result{Err: "shutdown"}
-	if code := h.step("a", "07:59:01", false); code != 1 {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.e.ProviderHTTP.Transport = nativeTransport(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		return nil, r.Context().Err()
+	})
+	h.now = at("07:59:01")
+	if code := h.e.Step(ctx, "a", false); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
 	if st := h.state("a"); st.LastSuccessSlot != "" || st.Running() {

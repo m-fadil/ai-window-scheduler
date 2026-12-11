@@ -1,210 +1,167 @@
 # AI window scheduler
 
-Satu container, banyak akun. Pada setiap slot (default **07.59 dan 13.00
-Asia/Jakarta**) scheduler mengirim satu pesan ringan per akun lewat CLI native
-Codex, Claude Code, atau omp. Ini penjadwal request, bukan pengelola kuota:
-respons sukses tidak membuktikan window baru dimulai. Request lain pada akun
-yang sama, batas mingguan, dan kebijakan provider tetap berlaku.
-
-## Struktur
-
-| Bagian | Isi |
-|---|---|
-| `cmd/awsched` | Satu binary Go: scheduler + UI web + `healthcheck`. |
-| `internal/engine` | Slot, claim, catch-up, konkurensi, healthcheck agregat. |
-| `internal/provider` | Cara memanggil tiap CLI, isolasi per akun, parser hasil. |
-| `internal/runner` | Eksekusi terbatas waktu dan output, kill process group. |
-| `internal/store` | SQLite (pure Go): akun, status slot, riwayat, pengaturan. |
-| `internal/web` | UI server-rendered; htmx hanya untuk polling status. |
-| `Dockerfile` | Multi-stage: binary Go + binary CLI vendor (tanpa Node/Bun). |
-
-Image berisi Codex 0.166.0, Claude Code 2.1.317, omp 18.18.6 sebagai binary
-standalone dengan versi dipin. Codex dan Claude diverifikasi sha256 saat build;
-installer omp memverifikasi sha256 dari build service-nya. Auto-update Claude
-dimatikan (`DISABLE_UPDATES=1`); `/usr/local/bin` dimiliki root sehingga user
-container tidak dapat menimpa binary.
+Satu binary Go, banyak akun. Pada setiap slot (default **07.59 dan 13.00
+Asia/Jakarta**) scheduler mengirim satu request ringan per akun. Codex, Claude,
+dan endpoint OpenAI-compatible dipanggil langsung lewat HTTP(S). Respons sukses
+tidak membuktikan window kuota baru dimulai.
 
 ## Menjalankan
 
-Repo ini hanya berisi kode dan `Dockerfile`. `compose.yaml` dan `.env.example`
-ada di stack `docker-stacks/ai-window-scheduler` dan hanya **menjalankan** image;
-compose tidak membangunnya. Bangun image di repo ini dulu, dengan tag yang sama
-dengan `AI_WINDOW_SCHEDULER_IMAGE` (default `ai-window-scheduler:local`):
+Image default berbasis `scratch`: hanya binary `awsched` dan sertifikat TLS.
+Tidak ada server HTTP, shell, binary Codex, atau binary Claude. Untuk binary
+Linux terpisah, host perlu menyediakan sertifikat CA:
 
 ```sh
-# di repo ini
 docker build -t ai-window-scheduler:local .
-
-# di stack
-cd ../docker-stacks/ai-window-scheduler
-cp .env.example .env           # opsional
-docker compose up -d
-docker compose exec scheduler cat /data/admin-token   # bila ADMIN_TOKEN tidak diisi
+# atau, tanpa Docker:
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o awsched ./cmd/awsched
 ```
 
-Buka `http://127.0.0.1:8080` dan masuk dengan token admin. UI hanya dipublikasikan
-ke loopback host; untuk akses jarak jauh pakai VPN (misalnya Tailscale) atau
-reverse proxy dengan TLS. Jangan membuka port ini ke internet.
+Compose ada di `docker-stacks/ai-window-scheduler`, bukan di repo ini. Gunakan
+tag yang sama dengan `AI_WINDOW_SCHEDULER_IMAGE`; hapus pemetaan `ports:` serta
+variabel `LISTEN` dan `ADMIN_TOKEN` dari konfigurasi lama. Compose tidak
+membangun image. Volume `/data` dimiliki UID 1000 di container.
+
+```sh
+cd ../docker-stacks/ai-window-scheduler
+docker compose up -d
+docker compose exec scheduler awsched add-account codex-1 codex
+docker compose exec -T scheduler awsched import-credentials codex-1 < /path/to/auth.json
+```
 
 ## Akun dan kredensial
 
-Satu akun = satu direktori kredensial `/data/acc/<id>/`. CLI berjalan dengan
-`HOME` dan variabel config-dir (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`) yang menunjuk
-ke direktori itu, dengan environment bersih: kredensial di environment scheduler
-tidak diwariskan. Jadi `codex-1`, `codex-2`, `claude-1`, dan seterusnya tidak
-saling berbagi login.
+Daftarkan akun dengan `awsched add-account ID codex [MODEL [EFFORT]]`,
+`awsched add-account ID claude [MODEL]`, atau `awsched add-account ID custom`, lalu impor JSON dengan
+`awsched import-credentials ID < FILE`. Tidak ada fitur login. Impor ulang
+mengganti file akun tersebut saja. Jangan taruh token di argumen perintah,
+source control, atau image.
 
-Dua cara mengisi kredensial per akun di halaman akun:
+`/data/credentials.json` adalah indeks per ID. Path di dalamnya relatif terhadap
+`DATA_DIR`. Entri yang sudah dimigrasikan tidak memuat token. Impor menyimpan
+isi asli tanpa mengubah format; direktori akun dibuat dengan mode `0700` dan file
+ditulis atomik dengan mode `0600`.
 
-- **Log in from here** (disarankan, Codex dan Claude): UI menjalankan login
-  native dan menampilkan tautan serta kode. Codex memakai device code; Claude
-  meminta kode dari browser yang ditempel kembali lewat kolom *Send*. Tidak ada
-  salinan token dari host.
-- **Paste credentials**: `auth.json` (Codex), `.credentials.json` (Claude), atau
-  baris `NAMA=nilai` untuk omp (`*_API_KEY`, `*_TOKEN`, `*_KEY`, `*_PAT`). Isi
-  hanya divalidasi bentuknya, disimpan mode `0600`, dan tidak pernah ditampilkan
-  lagi. Omp tidak mendukung login dari UI; login OAuth omp memerlukan terminal.
-
-**Satu login hanya untuk satu pemakai.** Refresh token dirotasi oleh CLI. Bila
-token yang sama dipakai CLI di host atau akun lain, salah satu sisi menjadi basi
-dan sesi dicabut. Buat login khusus untuk scheduler.
-
-Scheduler tidak memanggil endpoint OAuth dan tidak me-refresh token sendiri; CLI
-native yang melakukannya setiap kali dijalankan. Bila refresh gagal permanen,
-akun berstatus `failing` atau `needs login` dan login ulang diperlukan.
-
-## Status
-
-Badge di dashboard:
-
-| Badge | Arti |
-|---|---|
-| `connected` | Kredensial ada dan request terjadwal terakhir berhasil. Bukan probe langsung. |
-| `unverified` | Kredensial ada, belum pernah ada request. |
-| `running` | Request sedang berjalan. |
-| `failing` | Slot terakhir gagal atau terlewat, atau slot wajib belum selesai. |
-| `needs login` | Kredensial tidak ada atau tidak terbaca. |
-| `disabled` | Dilewati scheduler. |
-
-Tombol **Check status** menjalankan perintah status native (`codex login status`,
-`claude auth status`) tanpa memakai kuota; hasilnya bukan jaminan server menerima
-token. **Run now** mengirim request nyata dan memakai kuota. Riwayat per akun
-menyimpan 200 request terakhir (hasil, durasi, token, 20 baris keluaran bila gagal).
-Perlakukan keluaran kegagalan sebagai data privat.
-
-## Pengaturan
-
-Halaman *Settings*: jam slot, zona waktu, jendela catch-up, timeout request,
-jumlah akun paralel, stagger awal acak, effort dan prompt default, serta webhook
-kegagalan opsional (satu POST JSON `{account,event,message,text}` saat slot gagal
-atau terlewat; tanpa retry). Model, effort, dan prompt dapat ditimpa per akun.
-
-Environment hanya mengisi nilai awal saat start pertama: `SCHEDULE_TIMES`, `TZ`,
-`CATCH_UP_SECONDS`, `REQUEST_TIMEOUT`, `CONCURRENCY` (6), `START_STAGGER_SECONDS`
-(3), `PROMPT`, `EFFORT`. Selanjutnya UI yang berlaku. Lainnya: `ADMIN_TOKEN`
-(minimal 16 karakter), `LISTEN` (default `0.0.0.0:8080` di container),
-`DATA_DIR` (`/data`). Mengubah jam atau zona waktu memulai ulang pelacakan slot
-dari saat itu; riwayat dipertahankan.
-
-Bila jumlah akun melebihi konkurensi, UI memperingatkan: dalam kasus terburuk
-batch terakhir mulai setelah jendela catch-up dan slotnya tercatat terlewat.
-
-## Jadwal, catch-up, dan jaminan pengiriman
-
-Dipertahankan dari scheduler sebelumnya, kini per akun:
-
-- Slot boleh dimulai hingga `CATCH_UP_SECONDS` setelah jadwal (default 60 detik),
-  juga setelah restart. Slot yang lebih lama tidak dikejar; setelah scheduler
-  pernah mengamati jadwal, slot terlewat dicatat sebagai kegagalan. Instalasi atau
-  akun baru di luar grace window menunggu slot berikutnya.
-- Claim slot di-commit ke SQLite (`synchronous=FULL`) **sebelum** CLI dijalankan.
-  Slot yang sudah diklaim tidak diulang, termasuk bila proses mati sebelum respons
-  disimpan: **at-most-once attempt per slot**, bukan exactly-once. CLI sendiri
-  mungkin melakukan retry internal. Tidak ada retry loop scheduler.
-- Start tiap akun diacak sampai `START_STAGGER_SECONDS` (dibatasi setengah jendela
-  catch-up) agar tidak menembak provider pada detik yang sama.
-- Satu lock per akun mencegah request tumpang tindih (run manual yang bertabrakan
-  ditolak). Satu lock daemon pada volume mencegah dua container menjadwalkan; yang
-  kedua menunggu sebagai standby.
-- Run manual di grace window mengambil slot yang belum diklaim; di luar grace
-  window ia request tambahan dan tidak menutupi kegagalan slot terjadwal.
-- Perubahan jam mundur tidak mengulang slot. Jam host harus benar.
-- Database yang tidak terbaca membuat scheduler berhenti, bukan direset diam-diam.
-
-Timeout default 90 detik. Shutdown atau timeout mengirim SIGTERM ke process
-group, menunggu 5 detik, lalu SIGKILL untuk sisa proses termasuk turunannya.
-Keluaran CLI dibatasi 1 MiB; melewati batas dianggap gagal. Exit code nol tanpa
-hasil model yang valid tetap dianggap gagal.
-
-## Healthcheck
-
-`awsched healthcheck` (dijalankan Compose tiap 30 detik) membaca database dan
-berstatus `unhealthy` bila ada akun aktif yang kredensialnya tidak ada, request
-terakhir atau slot terjadwal gagal/terlewat, atau slot wajib belum berhasil
-melewati `CATCH_UP + TIMEOUT + 10` detik. Pesan menyebut akun yang bermasalah.
-`/healthz` di UI hanya menjawab `ok` atau `unhealthy` tanpa detail. Healthcheck
-lokal tidak membuktikan token diterima server. `restart: unless-stopped`
-menghidupkan ulang container yang keluar; status unhealthy saja tidak memicu
-restart dan tidak ada notifikasi selain webhook opsional.
-
-## Keamanan UI
-
-- Token admin wajib; sesi memakai cookie bertanda tangan HMAC, `HttpOnly`,
-  `SameSite=Strict` (`Secure` di balik HTTPS), berlaku 12 jam. Percobaan login
-  salah dibatasi 10 per menit.
-- Request `POST` lintas-origin ditolak (cek `Origin`/`Sec-Fetch-Site`).
-- CSP ketat (`default-src 'none'`, tanpa inline script/style); body form dibatasi
-  512 KiB; kredensial tidak pernah dikirim balik ke browser.
-- Direktori data dibuat `0700` dan berkas kredensial `0600` dimiliki UID 1000.
-  Container tanpa privileged mode, tanpa Docker socket.
-
-## Migrasi dari stack lama (`codex`, `claude`, `omp`)
-
-Jalankan dari direktori stack. Hentikan stack lama dulu agar tidak ada dua pemakai
-untuk satu refresh token:
-
-```sh
-docker compose stop codex claude omp
-# salin ke volume baru (sesuaikan nama volume lama dan id akun)
-docker compose run --rm --no-deps --user 0 -v ai-window-scheduler_codex-auth:/from:ro \
-  --entrypoint sh scheduler -c '
-    mkdir -p /data/acc/codex-1 && cp -a /from/auth.json /data/acc/codex-1/ &&
-    chown -R 1000:1000 /data && chmod -R go-rwx /data'
+```json
+{
+  "codex-1": {"provider": "codex", "file": "codex-1/auth.json"},
+  "codex-2": {"provider": "codex", "file": "codex-2/auth.json"},
+  "claude-1": {"provider": "claude", "file": "claude-1/.credentials.json"},
+  "gateway-1": {"provider": "custom", "file": "gateway-1/custom-credentials.json"}
+}
 ```
 
-Claude: `/from/.credentials.json` ke `/data/acc/claude-1/`. omp:
-`/from/agent` ke `/data/acc/omp-1/home/.omp/agent`. Lalu buat akun dengan id yang
-sama di UI. Status slot lama tidak dimigrasi; pelacakan dimulai dari saat akun
-dibuat.
+- **Codex:** `auth.json` dengan token ChatGPT memakai endpoint Codex yang
+  dirujuk [9RouterX](https://github.com/yanstd888/9routerx). Endpoint ini bukan
+  API publik dan dapat berubah. Token yang dirotasi ditulis ke `auth.json`
+  akun tersebut tanpa mengubah indeks atau file akun lain.
+  Setelah pindah, jangan pakai sesi yang sama di CLI lama atau di beberapa ID.
+  Jika token refresh ditolak permanen, login ulang dan impor kredensial baru.
+  `OPENAI_API_KEY` atau `api_key` memakai Responses API dengan tagihan API.
+  Untuk model tanpa reasoning, gunakan `awsched add-account ID codex MODEL off`.
+  Untuk akun yang sudah terdaftar, set `accounts.effort` ke `off`.
+  Rekaman OAuth yang sudah diterbitkan lewat [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+  juga dapat diimpor dan memakai Responses API dengan kuota ChatGPT.
+- **Claude:** impor mempertahankan `claudeAiOauth` tetapi tidak memakai token
+  itu untuk request. Integrasi [Claude Messages](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+  membutuhkan key Claude Console (`api_key` atau `ANTHROPIC_API_KEY` di objek
+  yang diimpor). Tagihan API terpisah dari kuota langganan. Tidak ada fallback
+  otomatis ke key yang tidak Anda sediakan.
 
-## Operasi dan pengembangan
+### Provider custom
 
-Perintah `docker compose` dijalankan dari direktori stack
-(`docker-stacks/ai-window-scheduler`):
+Gunakan gateway yang kompatibel dengan OpenAI Chat Completions. Simpan alamat
+dasar, model, dan API key di file JSON privat:
 
-```sh
-docker compose down            # volume data dipertahankan
-docker compose down -v         # menghapus kredensial DAN riwayat
-docker compose logs -f scheduler
-docker compose exec scheduler awsched healthcheck
+```json
+{
+  "base_url": "https://gateway.example/v1",
+  "model": "nama-model",
+  "api_key": "GANTI_DENGAN_API_KEY"
+}
 ```
 
-Pengembangan dari repo ini, tanpa login atau request model:
+```sh
+awsched add-account gateway-1 custom
+awsched import-credentials gateway-1 < custom-credentials.json
+```
+
+Scheduler menambahkan `/chat/completions` ke `base_url` dan mengirim API key
+sebagai Bearer token. Gunakan HTTPS kecuali endpoint berada di jaringan privat
+yang Anda percayai. Redirect tidak diikuti. Untuk mengubah model atau key,
+impor ulang JSON akun tersebut.
+
+Akun lama dengan provider yang sudah dihapus tidak otomatis dikonversi.
+Daftarkan akun custom baru dan nonaktifkan akun lama (`enabled=0` di tabel
+`accounts`) agar riwayat akun lama tetap tersimpan.
+
+## Migrasi
+
+Hentikan scheduler lama, cadangkan volume, lalu gunakan image baru dengan
+volume yang sama. Akun, pengaturan, dan riwayat di `state.db` tetap dipakai.
+Saat `serve` pertama kali berjalan, objek `creds` dari indeks lama dipindahkan
+ke file masing-masing akun yang didukung. Entri untuk provider yang sudah
+dihapus tetap disimpan dalam indeks privat, tetapi tidak menghalangi migrasi akun
+lain. Jika file tujuan sudah ada dan isinya berbeda, migrasi berhenti tanpa
+menimpanya.
+
+Jika kredensial lama hanya ada di volume `/data/acc/<id>/`, salin dulu dari
+container lama yang sudah dihentikan, **sebelum mengganti container**. Jalankan
+dari direktori Compose dan sesuaikan nama layanan dan ID:
+
+```sh
+docker compose stop scheduler
+umask 077
+backup=$(mktemp -d)
+docker compose cp scheduler:/data/acc/codex-1/auth.json "$backup/codex-auth.json"
+docker compose cp scheduler:/data/acc/claude-1/.credentials.json "$backup/claude-credentials.json"
+```
+
+Setelah konfigurasi Compose menunjuk ke image baru, impor kembali sebelum
+menyalakan scheduler:
+
+```sh
+docker compose run --rm --no-deps -T scheduler import-credentials codex-1 < "$backup/codex-auth.json"
+docker compose run --rm --no-deps -T scheduler import-credentials claude-1 < "$backup/claude-credentials.json"
+docker compose up -d
+```
+
+Akun Claude dengan OAuth saja akan `unhealthy` sampai diberi API key atau
+dinonaktifkan. Jika model lama tidak tersedia, perbarui kolom `model` pada tabel
+`accounts` sebelum start.
+
+## Pengaturan dan jaminan pengiriman
+
+Environment mengisi nilai awal yang belum tersimpan: `SCHEDULE_TIMES`, `TZ`,
+`CATCH_UP_SECONDS` (60), `REQUEST_TIMEOUT` (90), `CONCURRENCY` (6),
+`START_STAGGER_SECONDS` (3), `PROMPT`, dan `EFFORT`. `DATA_DIR` menentukan
+lokasi data (default `/data`). Pengaturan tersimpan tetap berlaku. Untuk
+mengubahnya, hentikan scheduler, cadangkan `state.db`, lalu ubah tabel
+`settings` dengan SQLite. Webhook opsional mengirim satu POST JSON
+`{account,event,message,text}` ketika slot gagal atau terlewat, tanpa retry.
+Prompt, status aktif, dan model bawaan akun Codex/Claude ada di tabel `accounts`.
+Effort hanya berlaku untuk Codex. Model provider custom berasal dari JSON impor.
+
+- Slot dapat dimulai selama jendela catch-up, termasuk setelah restart. Slot
+  lama yang sudah dilacak dicatat terlewat dan tidak diulang.
+- Claim disimpan ke SQLite (`synchronous=FULL`) sebelum inference. Slot yang
+  diklaim tidak diulang walaupun proses mati sebelum menyimpan respons.
+- Start tiap akun diacak hingga setengah jendela catch-up. Batas konkurensi
+  bisa membuat akun di batch terakhir melewati jendela itu.
+- Lock daemon mencegah dua scheduler memakai volume yang sama secara aktif.
+  Perubahan jam mundur tidak mengulang slot. Perubahan jam jadwal atau zona
+  waktu memulai ulang pelacakan, tanpa menghapus riwayat.
+- Timeout mencakup refresh dan inference; respons HTTP dibatasi 1 MiB.
+  Respons tanpa hasil akhir yang valid dianggap gagal.
+
+`awsched healthcheck` membaca status slot dan kredensial lokal tanpa request
+ke provider. Status `unhealthy` tidak dengan sendirinya memicu restart.
+Riwayat 200 request terakhir per akun disimpan di `state.db`.
+
+## Pengembangan
 
 ```sh
 go vet ./... && go test ./...
 ```
 
-Setelah mengubah kode atau `ARG` versi CLI, bangun ulang image di repo ini lalu
-buat ulang container dari direktori stack (compose tidak membangun image):
-
-```sh
-docker build -t ai-window-scheduler:local .
-cd ../docker-stacks/ai-window-scheduler && docker compose up -d
-```
-
-Tag versi CLI dipatok sebagai `ARG` di `Dockerfile` (`CODEX_VERSION`/`SHA256`,
-`CLAUDE_VERSION`/`SHA256`, `OMP_VERSION`). Mengganti versi Codex atau Claude
-berarti mengganti hash-nya juga. Image tidak diverifikasi terhadap login nyata:
-login browser, refresh token sungguhan, dan akses model membutuhkan akun
-pengguna dan tidak termasuk pengujian otomatis.
+Tes lokal tidak menggunakan akun atau kuota provider sungguhan.

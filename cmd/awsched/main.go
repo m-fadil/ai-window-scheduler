@@ -1,19 +1,11 @@
-// Command awsched schedules one lightweight request per account per slot and
-// serves a small operator UI.
-//
-//	awsched               run the scheduler and UI
-//	awsched healthcheck   local diagnostics for Docker HEALTHCHECK (no request)
+// Command awsched schedules one lightweight request per account per slot.
 package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -25,8 +17,8 @@ import (
 	_ "time/tzdata"
 
 	"awsched/internal/engine"
+	"awsched/internal/provider"
 	"awsched/internal/store"
-	"awsched/internal/web"
 )
 
 const daemonRetry = 30 * time.Second
@@ -51,7 +43,7 @@ func envInt(key string, def int) int {
 	return n
 }
 
-// defaults seed settings on first start only; afterwards the UI owns them.
+// defaults seed missing scheduler settings.
 func defaults() store.Settings {
 	return store.Settings{
 		Times:       envOr("SCHEDULE_TIMES", "07:59,13:00"),
@@ -76,10 +68,40 @@ func main() {
 		os.Exit(serve(dataDir))
 	case "healthcheck":
 		os.Exit(healthcheck(dataDir))
+	case "add-account":
+		args := os.Args[2:]
+		if len(args) < 2 || len(args) > 4 || (len(args) == 4 && args[1] != "codex") {
+			usage()
+			os.Exit(2)
+		}
+		var model, effort string
+		if len(args) >= 3 {
+			model = args[2]
+		}
+		if len(args) == 4 {
+			effort = args[3]
+		}
+		if err := addAccount(dataDir, args[0], args[1], model, effort); err != nil {
+			fmt.Fprintf(os.Stderr, "add-account: %v\n", err)
+			os.Exit(1)
+		}
+	case "import-credentials":
+		if len(os.Args) != 3 {
+			usage()
+			os.Exit(2)
+		}
+		if err := importCredentials(dataDir, os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "import-credentials: %v\n", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "usage: awsched [serve|healthcheck]\n")
+		usage()
 		os.Exit(2)
 	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: awsched [serve | healthcheck | add-account ID codex [MODEL [EFFORT]] | add-account ID claude [MODEL] | add-account ID custom | import-credentials ID < FILE]")
 }
 
 func dbPath(dataDir string) string { return filepath.Join(dataDir, "state.db") }
@@ -139,34 +161,58 @@ func lockDaemon(ctx context.Context, dataDir string) (*os.File, error) {
 	}
 }
 
-func adminToken(dataDir string) (string, error) {
-	if t := os.Getenv("ADMIN_TOKEN"); t != "" {
-		return t, nil
+func addAccount(dataDir, id, providerName, model, effort string) error {
+	if !store.ValidID(id) {
+		return fmt.Errorf("invalid id %q: use lowercase letters, digits, '-' or '_' (max 64)", id)
 	}
-	path := filepath.Join(dataDir, "admin-token")
-	if b, err := os.ReadFile(path); err == nil {
-		return strings.TrimSpace(string(b)), nil
+	spec, ok := provider.Get(providerName)
+	if !ok {
+		return fmt.Errorf("unknown provider %q", providerName)
 	}
-	raw := make([]byte, 24)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
+	if spec.Name == "custom" && model != "" {
+		return errors.New("set the custom model in the imported credentials JSON")
 	}
-	t := base64.RawURLEncoding.EncodeToString(raw)
-	if err := os.WriteFile(path, []byte(t+"\n"), 0o600); err != nil {
-		return "", err
+	if model == "" {
+		model = spec.DefaultModel
 	}
-	log.Printf("generated admin token; read it with: cat %s", path)
-	return t, nil
+
+	syscall.Umask(0o077)
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	st, err := store.Open(dbPath(dataDir), false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if spec.Name == "codex" && effort == "" {
+		settings, err := st.LoadSettings(defaults(), false)
+		if err != nil {
+			return err
+		}
+		effort = settings.Effort
+	}
+	return st.CreateAccount(store.Account{
+		ID: id, Provider: spec.Name, Model: model, Effort: effort, Enabled: true,
+	})
 }
 
-func cookieKey(st *store.Store) ([]byte, error) {
-	if v, ok, err := st.SecretGet("cookie"); err != nil {
-		return nil, err
-	} else if ok {
-		return base64.StdEncoding.DecodeString(v)
+func importCredentials(dataDir, id string) error {
+	st, err := store.Open(dbPath(dataDir), true)
+	if err != nil {
+		return err
 	}
-	k := web.NewKey()
-	return k, st.SecretSet("cookie", base64.StdEncoding.EncodeToString(k))
+	defer st.Close()
+	account, err := st.GetAccount(id)
+	if err != nil {
+		return fmt.Errorf("account %q: %w", id, err)
+	}
+	if _, ok := provider.Get(account.Provider); !ok {
+		return fmt.Errorf("JSON import is not supported for %s", account.Provider)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return provider.ImportCredentials(ctx, dataDir, id, account.Provider, os.Stdin)
 }
 
 func serve(dataDir string) int {
@@ -175,7 +221,7 @@ func serve(dataDir string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	if err := os.MkdirAll(filepath.Join(dataDir, "acc"), 0o700); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		log.Printf("cannot create %s: %v", dataDir, err)
 		return 1
 	}
@@ -188,6 +234,11 @@ func serve(dataDir string) int {
 		return 1
 	}
 	defer lock.Close()
+
+	if err := provider.MigrateCredentials(ctx, dataDir); err != nil {
+		log.Printf("scheduler stopped: cannot migrate credentials: %v", err)
+		return 1
+	}
 
 	st, err := store.Open(dbPath(dataDir), false)
 	if err != nil {
@@ -205,50 +256,10 @@ func serve(dataDir string) int {
 		log.Printf("invalid stored settings (fix them in %s): %v", dbPath(dataDir), err)
 		return 1
 	}
-	token, err := adminToken(dataDir)
-	if err != nil {
-		log.Printf("admin token: %v", err)
-		return 1
-	}
-	key, err := cookieKey(st)
-	if err != nil {
-		log.Printf("cookie key: %v", err)
-		return 1
-	}
-
 	eng := engine.New(st, dataDir, cfg)
-	eng.Logf = func(format string, args ...any) { log.Printf(format, args...) }
-	srv, err := web.New(ctx, eng, token, key)
-	if err != nil {
-		log.Printf("web: %v", err)
-		return 1
-	}
-	addr := envOr("LISTEN", "127.0.0.1:8080")
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		log.Printf("listen %s: %v", addr, err)
-		return 1
-	}
-	httpSrv := &http.Server{
-		Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second,
-	}
-	log.Printf("starting: times=%s tz=%s timeout=%ds catch_up=%ds concurrency=%d ui=http://%s",
-		cfg.Times, cfg.TZ, cfg.Timeout, cfg.CatchUp, cfg.Concurrency, addr)
-
-	done := make(chan struct{})
-	go func() { eng.Run(ctx); close(done) }()
-	go func() {
-		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("http: %v", err)
-			stop()
-		}
-	}()
-
-	<-ctx.Done()
-	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(shutdown)
-	<-done
+	eng.Logf = log.Printf
+	log.Printf("starting: times=%s tz=%s timeout=%ds catch_up=%ds concurrency=%d",
+		cfg.Times, cfg.TZ, cfg.Timeout, cfg.CatchUp, cfg.Concurrency)
+	eng.Run(ctx)
 	return 0
 }

@@ -181,14 +181,6 @@ func (s *Store) SaveSettings(v Settings) error {
 	return tx.Commit()
 }
 
-// SecretGet / SecretSet keep small internal values (cookie signing key).
-func (s *Store) SecretGet(name string) (string, bool, error) { return s.setting("secret:" + name) }
-
-func (s *Store) SecretSet(name, value string) error {
-	_, err := s.db.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "secret:"+name, value)
-	return err
-}
-
 // ---- accounts ----
 
 type Account struct {

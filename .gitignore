@@ -1,2 +1,7 @@
 .env
 /awsched
+credentials.json
+auth.json
+.credentials.json
+.credentials-*
+custom-credentials.json

@@ -13,25 +13,19 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"awsched/internal/provider"
-	"awsched/internal/runner"
 	"awsched/internal/schedule"
 	"awsched/internal/store"
 )
 
 const (
-	MaxOutputBytes = 1024 * 1024
-	failTailLines  = 20
-	failTailChars  = 1000
-	healthSlack    = 10 * time.Second // terminate grace + margin, as before
-	tickInterval   = 5 * time.Second
+	healthSlack  = 10 * time.Second
+	tickInterval = 5 * time.Second
 )
 
 // Config is validated, parsed settings.
@@ -69,14 +63,12 @@ func BuildConfig(s store.Settings) (Config, error) {
 }
 
 type Engine struct {
-	Store   *store.Store
-	DataDir string
-	Now     func() time.Time
-	// RunCLI is replaceable in tests.
-	RunCLI func(ctx context.Context, argv, env []string, dir string, timeout time.Duration, maxOut int) runner.Result
-	Logf   func(format string, args ...any)
-	HTTP   *http.Client
-	Logins *Logins
+	Store        *store.Store
+	DataDir      string
+	Now          func() time.Time
+	Logf         func(format string, args ...any)
+	HTTP         *http.Client
+	ProviderHTTP *http.Client
 
 	cfg   atomic.Pointer[Config]
 	locks sync.Map // account id -> *sync.Mutex
@@ -89,9 +81,9 @@ type Engine struct {
 
 func New(st *store.Store, dataDir string, cfg Config) *Engine {
 	e := &Engine{
-		Store: st, DataDir: dataDir, Now: time.Now, RunCLI: runner.Run,
+		Store: st, DataDir: dataDir, Now: time.Now,
 		Logf: func(string, ...any) {}, HTTP: &http.Client{Timeout: 10 * time.Second},
-		Logins: NewLogins(), wake: make(chan struct{}, 1),
+		ProviderHTTP: provider.NewHTTPClient(), wake: make(chan struct{}, 1),
 	}
 	e.cfg.Store(&cfg)
 	return e
@@ -120,11 +112,6 @@ func (e *Engine) Wake() {
 	default:
 	}
 }
-
-// AccountDir is where an account's credentials and CLI home live.
-func (e *Engine) AccountDir(id string) string { return accountDir(e.DataDir, id) }
-
-func accountDir(dataDir, id string) string { return filepath.Join(dataDir, "acc", id) }
 
 func (e *Engine) mutex(id string) *sync.Mutex {
 	m, _ := e.locks.LoadOrStore(id, new(sync.Mutex))
@@ -192,13 +179,12 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 		st.RunningStarted, st.RunningSlot, st.LastOK, st.LastError = "", "", &f, msg
 		e.save(st)
 	}
-	dir := e.AccountDir(id)
-	problem := spec.AuthProblem(dir)
+	problem := provider.CredentialProblem(e.DataDir, id, spec)
 	if st.AuthError != problem {
 		st.AuthError = problem
 		e.save(st)
 		if problem == "" {
-			e.Logf("%s: credentials available; native CLI manages refresh", id)
+			e.Logf("%s: credentials available", id)
 		} else {
 			e.Logf("%s: %s", id, problem)
 		}
@@ -249,46 +235,43 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 		claimed = iso(slot)
 		st.LastSlot, st.SlotOK, st.SlotError = claimed, nil, ""
 	}
-	// Persist the claim before starting the CLI: at-most-once, not exactly-once.
+	// Persist the claim before attempting inference: at-most-once, not exactly-once.
 	st.RunningStarted, st.RunningSlot = iso(now), claimed
 	if !e.save(st) {
 		return 1
 	}
 
 	e.Logf("%s: sending one ephemeral request", id)
-	res, reply, tokens := e.execute(ctx, acct, spec, c)
-	ok = res.Err == ""
-	tail := ""
+	start := time.Now()
+	reply, tokens, err := e.execute(ctx, acct, spec, c)
+	duration := time.Since(start)
+	ok = err == nil
+	var runError string
 	if !ok {
-		e.Logf("%s: request FAILED %s; duration=%.0fs; no retry", id, res.Err, res.Duration.Seconds())
-		tail = failureTail(res.Lines)
-		if tail != "" {
-			for _, l := range strings.Split(tail, "\n") {
-				e.Logf("%s>   %s", id, l)
-			}
-		}
+		runError = err.Error()
+		e.Logf("%s: request FAILED %s; duration=%.0fs; no retry", id, runError, duration.Seconds())
 	} else {
-		e.Logf("%s: request OK duration=%.0fs tokens=%s reply=%q", id, res.Duration.Seconds(), orQ(tokens), truncate(reply, 1000))
+		e.Logf("%s: request OK duration=%.0fs tokens=%s reply=%q", id, duration.Seconds(), orQ(tokens), truncate(reply, 1000))
 	}
 
 	done := e.Now().In(c.Loc)
 	st.RunningStarted, st.RunningSlot = "", ""
-	st.LastRunAt, st.LastOK, st.LastError = iso(done), &ok, res.Err
+	st.LastRunAt, st.LastOK, st.LastError = iso(done), &ok, runError
 	if claimed != "" {
-		st.SlotOK, st.SlotError = &ok, res.Err
+		st.SlotOK, st.SlotError = &ok, runError
 		if ok {
 			st.LastSuccessSlot = claimed
 		}
 	}
 	e.save(st)
 	if err := e.Store.AddRun(store.Run{
-		AccountID: id, Slot: claimed, Manual: manual, StartedAt: iso(now), DurationMS: res.Duration.Milliseconds(),
-		OK: ok, Error: res.Err, Tokens: tokens, Reply: truncate(reply, 1000), Tail: tail,
+		AccountID: id, Slot: claimed, Manual: manual, StartedAt: iso(now), DurationMS: duration.Milliseconds(),
+		OK: ok, Error: runError, Tokens: tokens, Reply: truncate(reply, 1000),
 	}); err != nil {
 		e.Logf("%s: cannot record run: %v", id, err)
 	}
 	if !ok && claimed != "" {
-		e.notify(id, "failed", res.Err)
+		e.notify(id, "failed", runError)
 	}
 	if !ok {
 		return 1
@@ -315,37 +298,15 @@ func (e *Engine) save(st store.State) bool {
 	return true
 }
 
-func (e *Engine) execute(ctx context.Context, a store.Account, spec *provider.Spec, c Config) (runner.Result, string, string) {
-	dir := e.AccountDir(a.ID)
-	if err := provider.PrepareDir(spec, dir); err != nil {
-		return runner.Result{Err: fmt.Sprintf("Cannot prepare account directory: %v", err)}, "", ""
-	}
+func (e *Engine) execute(ctx context.Context, a store.Account, spec *provider.Spec, c Config) (string, string, error) {
 	prompt := a.Prompt
 	if prompt == "" {
 		prompt = c.Prompt
 	}
-	argv := spec.Command(provider.Params{Model: a.Model, Effort: a.Effort, Prompt: prompt})
-	res := e.RunCLI(ctx, argv, provider.Environ(spec, dir), provider.Home(dir),
-		time.Duration(c.Timeout)*time.Second, MaxOutputBytes)
-	if res.Err != "" {
-		return res, "", ""
-	}
-	reply, tokens, err := spec.Summarize(res.Lines)
-	if err != nil {
-		res.Err = "Invalid CLI result: " + err.Error()
-	}
-	return res, reply, tokens
-}
-
-func failureTail(lines []string) string {
-	if len(lines) > failTailLines {
-		lines = lines[len(lines)-failTailLines:]
-	}
-	out := make([]string, len(lines))
-	for i, l := range lines {
-		out[i] = truncate(l, failTailChars)
-	}
-	return strings.Join(out, "\n")
+	params := provider.Params{Model: a.Model, Effort: a.Effort, Prompt: prompt}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.Timeout)*time.Second)
+	defer cancel()
+	return provider.RunNative(ctx, e.ProviderHTTP, e.DataDir, a.ID, spec.Name, params)
 }
 
 func truncate(s string, n int) string {
@@ -434,47 +395,4 @@ func (e *Engine) semaphore() chan struct{} {
 		e.sem, e.semSize = make(chan struct{}, n), n
 	}
 	return e.sem
-}
-
-// CheckNative runs the provider's quota-free status command and records it.
-func (e *Engine) CheckNative(ctx context.Context, id string) (string, error) {
-	acct, err := e.Store.GetAccount(id)
-	if err != nil {
-		return "", err
-	}
-	spec, _ := provider.Get(acct.Provider)
-	c := e.Config()
-	st, err := e.Store.GetState(id)
-	if err != nil {
-		return "", err
-	}
-	var msg string
-	if spec.StatusCmd == nil {
-		msg = "no native status command; credentials are checked locally only"
-	} else {
-		dir := e.AccountDir(id)
-		if err := provider.PrepareDir(spec, dir); err != nil {
-			return "", err
-		}
-		res := e.RunCLI(ctx, spec.StatusCmd, provider.Environ(spec, dir), provider.Home(dir), 20*time.Second, 64*1024)
-		text := truncate(strings.TrimSpace(strings.Join(res.Lines, " ")), 300)
-		if res.Err != "" {
-			msg = fmt.Sprintf("failed (%s): %s", res.Err, text)
-		} else {
-			msg = "ok: " + text
-		}
-	}
-	st.NativeStatus, st.NativeCheckedAt = msg, iso(e.Now().In(c.Loc))
-	if !e.save(st) {
-		return msg, fmt.Errorf("cannot save status")
-	}
-	return msg, nil
-}
-
-// RemoveAccountFiles deletes an account's credential directory.
-func (e *Engine) RemoveAccountFiles(id string) error {
-	if !store.ValidID(id) {
-		return fmt.Errorf("invalid id")
-	}
-	return os.RemoveAll(e.AccountDir(id))
 }

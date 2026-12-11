@@ -17,7 +17,7 @@ func AccountProblem(a store.Account, st store.State, c Config, dataDir string, n
 	if !ok {
 		return fmt.Sprintf("unknown provider %q", a.Provider)
 	}
-	if p := spec.AuthProblem(accountDir(dataDir, a.ID)); p != "" {
+	if p := provider.CredentialProblem(dataDir, a.ID, spec); p != "" {
 		return p
 	}
 	now = now.In(c.Loc)
