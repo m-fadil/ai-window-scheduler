@@ -29,7 +29,7 @@ const (
 
 var codexSpec = &Spec{Name: "codex", DefaultModel: "gpt-6.2-sol", credentialFilename: "auth.json"}
 
-var errCodexReimport = errors.New("OpenAI rejected the refresh token; reauthenticate and run awsched import-credentials")
+var errCodexReimport = errors.New("OpenAI rejected the refresh token; reauthenticate and run awsched account credentials replace")
 
 type codexAuth struct {
 	APIKey           string      `json:"api_key"`

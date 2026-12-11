@@ -20,6 +20,11 @@ func AccountProblem(a store.Account, st store.State, c Config, dataDir string, n
 	if p := provider.CredentialProblem(dataDir, a.ID, spec); p != "" {
 		return p
 	}
+	return ScheduleProblem(st, c, now)
+}
+
+// ScheduleProblem checks recorded slot health independently of credentials.
+func ScheduleProblem(st store.State, c Config, now time.Time) string {
 	now = now.In(c.Loc)
 	if st.Schedule != c.Label {
 		return "Scheduler has not initialized this schedule"

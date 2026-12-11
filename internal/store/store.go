@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -29,7 +28,7 @@ func Open(path string, readOnly bool) (*Store, error) {
 	if readOnly {
 		dsn += "&mode=ro"
 	} else {
-		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_txlock=immediate"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -96,89 +95,6 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS runs_account ON runs(account_id, id DESC);`)
 	return err
-}
-
-// ---- settings ----
-
-// Settings are global scheduler settings.
-type Settings struct {
-	Times       string // "HH:MM,HH:MM"
-	TZ          string
-	CatchUp     int // seconds
-	Timeout     int // seconds
-	Concurrency int
-	Jitter      int    // max seconds of random start stagger per account
-	Prompt      string // default prompt
-	Effort      string // default effort
-	Webhook     string // optional failure notification URL
-}
-
-func (s *Store) setting(key string) (string, bool, error) {
-	var v string
-	err := s.db.QueryRow("SELECT value FROM settings WHERE key=?", key).Scan(&v)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	return v, err == nil, err
-}
-
-// LoadSettings returns stored settings, using defaults for missing keys. With
-// persist, missing keys are written so later default changes do not alter an
-// existing install; a read-only caller passes false.
-func (s *Store) LoadSettings(defaults Settings, persist bool) (Settings, error) {
-	fields := []struct{ key, def string }{
-		{"times", defaults.Times},
-		{"tz", defaults.TZ},
-		{"catch_up", strconv.Itoa(defaults.CatchUp)},
-		{"timeout", strconv.Itoa(defaults.Timeout)},
-		{"concurrency", strconv.Itoa(defaults.Concurrency)},
-		{"jitter", strconv.Itoa(defaults.Jitter)},
-		{"prompt", defaults.Prompt},
-		{"effort", defaults.Effort},
-		{"webhook", defaults.Webhook},
-	}
-	values := map[string]string{}
-	for _, f := range fields {
-		v, ok, err := s.setting(f.key)
-		if err != nil {
-			return Settings{}, err
-		}
-		if !ok {
-			v = f.def
-			if persist {
-				if _, err := s.db.Exec("INSERT INTO settings(key,value) VALUES(?,?)", f.key, v); err != nil {
-					return Settings{}, err
-				}
-			}
-		}
-		values[f.key] = v
-	}
-	atoi := func(k string) int { n, _ := strconv.Atoi(values[k]); return n }
-	return Settings{
-		Times: values["times"], TZ: values["tz"], CatchUp: atoi("catch_up"),
-		Timeout: atoi("timeout"), Concurrency: atoi("concurrency"), Jitter: atoi("jitter"),
-		Prompt: values["prompt"], Effort: values["effort"], Webhook: values["webhook"],
-	}, nil
-}
-
-// SaveSettings stores every field.
-func (s *Store) SaveSettings(v Settings) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for k, val := range map[string]string{
-		"times": v.Times, "tz": v.TZ, "catch_up": strconv.Itoa(v.CatchUp),
-		"timeout": strconv.Itoa(v.Timeout), "concurrency": strconv.Itoa(v.Concurrency),
-		"jitter": strconv.Itoa(v.Jitter), "prompt": v.Prompt, "effort": v.Effort,
-		"webhook": v.Webhook,
-	} {
-		if _, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", k, val); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }
 
 // ---- accounts ----
@@ -251,9 +167,9 @@ func (s *Store) CreateAccount(a Account) error {
 	return tx.Commit()
 }
 
-func (s *Store) UpdateAccount(a Account) error {
-	res, err := s.db.Exec("UPDATE accounts SET model=?, effort=?, prompt=?, enabled=? WHERE id=?",
-		a.Model, a.Effort, a.Prompt, b2i(a.Enabled), a.ID)
+func (s *Store) UpdateAccountSettings(a Account) error {
+	res, err := s.db.Exec("UPDATE accounts SET model=?, effort=?, prompt=? WHERE id=?",
+		a.Model, a.Effort, a.Prompt, a.ID)
 	if err != nil {
 		return err
 	}
@@ -261,6 +177,34 @@ func (s *Store) UpdateAccount(a Account) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetAccountEnabled changes scheduling without modifying slot or run history.
+// Resuming starts a new tracking interval; enabling an active account is a no-op.
+func (s *Store) SetAccountEnabled(id string, enabled bool, now func() time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if enabled {
+		_, err := tx.Exec(`UPDATE state SET tracking_since=?
+WHERE account_id=? AND EXISTS (SELECT 1 FROM accounts WHERE id=state.account_id AND enabled=0)`,
+			now().UTC().Format(time.RFC3339Nano), id)
+		if err != nil {
+			return err
+		}
+	}
+	res, err := tx.Exec("UPDATE accounts SET enabled=? WHERE id=?", b2i(enabled), id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeleteAccount(id string) error {
@@ -353,6 +297,32 @@ auth_error=?,native_status=?,native_checked_at=? WHERE account_id=?`,
 		st.Schedule, st.TrackingSince, st.LastSlot, nb(st.SlotOK), st.SlotError, st.LastSuccessSlot,
 		st.RunningStarted, st.RunningSlot, st.LastRunAt, nb(st.LastOK), st.LastError, st.AuthError,
 		st.NativeStatus, st.NativeCheckedAt, st.AccountID)
+	return err
+}
+
+// SaveScheduleStep persists scheduling decisions, including the durable
+// request claim, only while the account is enabled and has not resumed since
+// the decision was made.
+func (s *Store) SaveScheduleStep(st *State, previousTrackingSince string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE state SET schedule=?,tracking_since=?,last_slot=?,slot_ok=?,slot_error=?,
+running_started_at=?,running_slot=?,last_ok=?,last_error=?,auth_error=?
+WHERE account_id=? AND tracking_since=?
+AND EXISTS (SELECT 1 FROM accounts WHERE id=state.account_id AND enabled=1)`,
+		st.Schedule, st.TrackingSince, st.LastSlot, nb(st.SlotOK), st.SlotError, st.RunningStarted,
+		st.RunningSlot, nb(st.LastOK), st.LastError, st.AuthError, st.AccountID, previousTrackingSince)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
+}
+
+// SaveRequestResult can complete an already claimed request after a pause or
+// resume, without replacing the account's current tracking interval.
+func (s *Store) SaveRequestResult(st *State) error {
+	_, err := s.db.Exec(`UPDATE state SET slot_ok=?,slot_error=?,last_success_slot=?,
+running_started_at='',running_slot='',last_run_at=?,last_ok=?,last_error=? WHERE account_id=?`,
+		nb(st.SlotOK), st.SlotError, st.LastSuccessSlot, st.LastRunAt, nb(st.LastOK), st.LastError, st.AccountID)
 	return err
 }
 

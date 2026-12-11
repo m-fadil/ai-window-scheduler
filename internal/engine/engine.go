@@ -150,6 +150,9 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 		e.Logf("%s: %v", id, err)
 		return 1
 	}
+	if !acct.Enabled {
+		return 0
+	}
 	spec, ok := provider.Get(acct.Provider)
 	if !ok {
 		e.Logf("%s: unknown provider %q", id, acct.Provider)
@@ -163,11 +166,15 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 	c := e.Config()
 	now := e.Now().In(c.Loc)
 	catchUp := time.Duration(c.CatchUp) * time.Second
+	previousTrackingSince := st.TrackingSince
+	dirty := false
 
 	if st.Schedule != c.Label {
 		st.Schedule = c.Label
-		st.TrackingSince = iso(now.Add(-catchUp))
-		e.save(st)
+		if since := now.Add(-catchUp); since.After(parseTime(st.TrackingSince)) {
+			st.TrackingSince = iso(since)
+		}
+		dirty = true
 	}
 	if st.Running() {
 		msg := "Previous request interrupted; claimed slot will not be retried"
@@ -177,31 +184,42 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 		}
 		f := false
 		st.RunningStarted, st.RunningSlot, st.LastOK, st.LastError = "", "", &f, msg
-		e.save(st)
+		dirty = true
 	}
 	problem := provider.CredentialProblem(e.DataDir, id, spec)
-	if st.AuthError != problem {
+	authChanged := st.AuthError != problem
+	if authChanged {
 		st.AuthError = problem
-		e.save(st)
-		if problem == "" {
-			e.Logf("%s: credentials available", id)
-		} else {
-			e.Logf("%s: %s", id, problem)
-		}
+		dirty = true
 	}
 
 	slot := expectedSlot(now, st, c)
 	lastSlot := parseTime(st.LastSlot)
 	pending := !slot.IsZero() && (lastSlot.IsZero() || slot.After(lastSlot))
 	inGrace := !slot.IsZero() && now.Sub(slot) <= catchUp
+	var missed string
 	if pending && !inGrace {
-		msg := fmt.Sprintf("Missed scheduled slot %s; outside catch-up window", iso(slot))
+		missed = fmt.Sprintf("Missed scheduled slot %s; outside catch-up window", iso(slot))
 		f := false
-		st.LastSlot, st.SlotOK, st.SlotError = iso(slot), &f, msg
-		e.save(st)
-		e.Logf("%s: %s", id, msg)
-		e.notify(id, "missed", msg)
-		pending = false
+		st.LastSlot, st.SlotOK, st.SlotError = iso(slot), &f, missed
+		pending, dirty = false, true
+	}
+	if dirty {
+		if saved, code := e.saveScheduleStep(&st, previousTrackingSince); !saved {
+			return code
+		}
+		previousTrackingSince = st.TrackingSince
+	}
+	if authChanged {
+		if problem == "" {
+			e.Logf("%s: credentials available", id)
+		} else {
+			e.Logf("%s: %s", id, problem)
+		}
+	}
+	if missed != "" {
+		e.Logf("%s: %s", id, missed)
+		e.notify(id, "missed", missed)
 	}
 	if problem != "" {
 		return 1
@@ -237,8 +255,8 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 	}
 	// Persist the claim before attempting inference: at-most-once, not exactly-once.
 	st.RunningStarted, st.RunningSlot = iso(now), claimed
-	if !e.save(st) {
-		return 1
+	if saved, code := e.saveScheduleStep(&st, previousTrackingSince); !saved {
+		return code
 	}
 
 	e.Logf("%s: sending one ephemeral request", id)
@@ -255,7 +273,6 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 	}
 
 	done := e.Now().In(c.Loc)
-	st.RunningStarted, st.RunningSlot = "", ""
 	st.LastRunAt, st.LastOK, st.LastError = iso(done), &ok, runError
 	if claimed != "" {
 		st.SlotOK, st.SlotError = &ok, runError
@@ -263,7 +280,9 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 			st.LastSuccessSlot = claimed
 		}
 	}
-	e.save(st)
+	if err := e.Store.SaveRequestResult(&st); err != nil {
+		e.Logf("%s: cannot save request result: %v", id, err)
+	}
 	if err := e.Store.AddRun(store.Run{
 		AccountID: id, Slot: claimed, Manual: manual, StartedAt: iso(now), DurationMS: duration.Milliseconds(),
 		OK: ok, Error: runError, Tokens: tokens, Reply: truncate(reply, 1000),
@@ -290,12 +309,13 @@ func (e *Engine) jitter(c Config) time.Duration {
 	return time.Duration(rand.Int64N(int64(limit)))
 }
 
-func (e *Engine) save(st store.State) bool {
-	if err := e.Store.SaveState(st); err != nil {
+func (e *Engine) saveScheduleStep(st *store.State, trackingSince string) (bool, int) {
+	saved, err := e.Store.SaveScheduleStep(st, trackingSince)
+	if err != nil {
 		e.Logf("%s: cannot save state: %v", st.AccountID, err)
-		return false
+		return false, 1
 	}
-	return true
+	return saved, 0
 }
 
 func (e *Engine) execute(ctx context.Context, a store.Account, spec *provider.Spec, c Config) (string, string, error) {
@@ -334,10 +354,13 @@ func (e *Engine) notify(id, kind, message string) {
 	go func() {
 		resp, err := e.HTTP.Post(url, "application/json", bytes.NewReader(body))
 		if err != nil {
-			e.Logf("webhook: %v", err)
+			e.Logf("webhook: delivery failed")
 			return
 		}
 		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			e.Logf("webhook: returned HTTP %d", resp.StatusCode)
+		}
 	}()
 }
 

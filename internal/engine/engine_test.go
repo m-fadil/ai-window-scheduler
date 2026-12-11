@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -48,7 +50,7 @@ func newHarness(t *testing.T) *harness {
 	settings, err := st.LoadSettings(store.Settings{
 		Times: "07:59,13:00", TZ: "Asia/Jakarta", CatchUp: 60, Timeout: 90,
 		Concurrency: 4, Jitter: 0, Prompt: "Reply only OK.", Effort: "low",
-	}, true)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,6 +298,168 @@ func TestScheduleChangeRestartsTrackingButKeepsHistory(t *testing.T) {
 	h.step("a", "13:00:30", false)
 	if h.calls.Load() != 1 {
 		t.Fatalf("slot replayed after schedule edit: %d", h.calls.Load())
+	}
+}
+
+func TestRestartWithChangedTimezoneDoesNotReplayClaim(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "13:00:01", false)
+	old := h.state("a")
+	if h.calls.Load() != 1 || old.LastSlot == "" {
+		t.Fatal("first scheduler did not claim the slot")
+	}
+	s := h.e.Config().Settings
+	s.TZ, s.Times = "UTC", "06:00,11:00"
+	cfg, err := BuildConfig(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(h.st, h.e.DataDir, cfg)
+	restarted.Now, restarted.ProviderHTTP = h.e.Now, h.e.ProviderHTTP
+	h.e = restarted
+	h.step("a", "13:00:30", false)
+	if h.calls.Load() != 1 || h.state("a").LastSlot != old.LastSlot {
+		t.Fatal("restart replayed the same absolute slot under a different timezone")
+	}
+}
+
+func (h *harness) setEnabled(id string, enabled bool, now time.Time) {
+	h.t.Helper()
+	if err := h.st.SetAccountEnabled(id, enabled, func() time.Time { return now }); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func TestDisabledAccountIsSkippedEvenWhenAlreadyQueued(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.setEnabled("a", false, at("12:59:00"))
+	// Step may still be queued from a tick that listed the account as enabled.
+	if code := h.step("a", "13:00:01", false); code != 0 || h.calls.Load() != 0 || h.state("a").LastSlot != "" {
+		t.Fatalf("disabled account was not skipped: exit=%d, calls=%d", code, h.calls.Load())
+	}
+}
+
+func TestDisableAfterEnabledReadSkipsDurableClaim(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		manual bool
+	}{{"scheduled", false}, {"manual", true}} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.account("a", true)
+			h.step("a", "07:58:00", false)
+			// Step has read both the account and state before sampling the clock.
+			h.e.Now = func() time.Time {
+				now := at("07:59:01")
+				h.setEnabled("a", false, now)
+				return now
+			}
+			if code := h.e.Step(t.Context(), "a", test.manual); code != 0 || h.calls.Load() != 0 {
+				t.Fatalf("disabled account dispatched: exit=%d, calls=%d", code, h.calls.Load())
+			}
+			if st := h.state("a"); st.LastSlot != "" || st.Running() {
+				t.Fatalf("disabled account claimed a request: %+v", st)
+			}
+		})
+	}
+}
+
+func TestResumingAccountSkipsPausedSlotAndKeepsHistory(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "07:59:01", false)
+	before := h.state("a")
+	h.setEnabled("a", false, at("08:00:00"))
+	h.setEnabled("a", true, at("13:00:30"))
+	h.step("a", "13:00:30", false) // Within grace, but the account was paused at 13:00.
+	h.step("a", "13:10:00", false)
+	if st := h.state("a"); h.calls.Load() != 1 || st.LastSlot != before.LastSlot || st.LastSuccessSlot != before.LastSuccessSlot {
+		t.Fatalf("resuming processed the paused slot: calls=%d, state=%+v", h.calls.Load(), st)
+	}
+	if p := h.problem("a", "13:10:00"); p != "" {
+		t.Fatalf("paused slot reported as unhealthy: %q", p)
+	}
+	h.now = at("07:59:01").AddDate(0, 0, 1)
+	if code := h.e.Step(t.Context(), "a", false); code != 0 || h.calls.Load() != 2 {
+		t.Fatalf("first new due slot did not run: exit=%d, calls=%d", code, h.calls.Load())
+	}
+	runs, err := h.st.ListRuns("a", 10)
+	if err != nil || len(runs) != 2 || runs[1].Slot != before.LastSlot {
+		t.Fatalf("run history after resuming: %+v, err=%v", runs, err)
+	}
+}
+
+func TestResumeBeforeFirstStepDoesNotReopenPausedSlot(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.setEnabled("a", false, at("07:58:00"))
+	h.setEnabled("a", true, at("07:59:00").Add(time.Millisecond))
+	h.step("a", "07:59:01", false)
+	if h.calls.Load() != 0 {
+		t.Fatal("first step replayed a slot from before resume")
+	}
+	if code := h.step("a", "13:00:01", false); code != 0 || h.calls.Load() != 1 {
+		t.Fatalf("new due slot did not run: exit=%d, calls=%d", code, h.calls.Load())
+	}
+}
+
+func TestStaleStepDoesNotRecordMissedSlotAfterResume(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "07:58:00", false)
+	h.e.Now = func() time.Time {
+		h.setEnabled("a", false, at("07:58:01"))
+		h.setEnabled("a", true, at("13:09:00"))
+		return at("13:10:00")
+	}
+	if code := h.e.Step(t.Context(), "a", false); code != 0 {
+		t.Fatalf("stale step exited %d", code)
+	}
+	if st := h.state("a"); st.LastSlot != "" || !parseTime(st.TrackingSince).Equal(at("13:09:00")) {
+		t.Fatalf("stale step overwrote the resumed account: %+v", st)
+	}
+}
+
+func TestRequestResultSurvivesResumeWithoutOverwritingTracking(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", true)
+	h.e.ProviderHTTP.Transport = nativeTransport(func(*http.Request) (*http.Response, error) {
+		h.setEnabled("a", false, at("07:59:02"))
+		h.setEnabled("a", true, at("13:09:00"))
+		h.now = at("13:09:01")
+		return h.response()
+	})
+	if code := h.step("a", "07:59:01", false); code != 0 {
+		t.Fatalf("claimed request did not finish: exit=%d", code)
+	}
+	h.step("a", "13:10:00", false)
+	if st := h.state("a"); st.Running() || st.LastSlot != iso(at("07:59:00")) || st.LastSuccessSlot != st.LastSlot {
+		t.Fatalf("the completed request or resume boundary was lost: %+v", st)
+	}
+}
+
+func TestWebhookFailureDoesNotLogURLOrTransportDetails(t *testing.T) {
+	h := newHarness(t)
+	settings := h.e.Config().Settings
+	settings.Webhook = "https://example.test/secret-webhook"
+	if err := h.e.SetConfig(settings); err != nil {
+		t.Fatal(err)
+	}
+	h.e.HTTP.Transport = nativeTransport(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("secret-transport-details")
+	})
+	logs := make(chan string, 1)
+	h.e.Logf = func(format string, args ...any) { logs <- fmt.Sprintf(format, args...) }
+	h.e.notify("a", "failed", "example")
+	select {
+	case msg := <-logs:
+		if !strings.Contains(msg, "delivery failed") || strings.Contains(msg, "secret-") {
+			t.Fatalf("unexpected webhook log %q", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("webhook failure was not reported")
 	}
 }
 

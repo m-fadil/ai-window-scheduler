@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -37,17 +36,20 @@ func envInt(key string, def int) int {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid %s: %q\n", key, v)
-		os.Exit(2)
+		return -1 // Rejected by config validation if the stored config does not override it.
 	}
 	return n
 }
 
 // defaults seed missing scheduler settings.
 func defaults() store.Settings {
+	tz, supplied := os.LookupEnv("TZ")
+	if !supplied {
+		tz = "Asia/Jakarta"
+	}
 	return store.Settings{
 		Times:       envOr("SCHEDULE_TIMES", "07:59,13:00"),
-		TZ:          envOr("TZ", "Asia/Jakarta"),
+		TZ:          tz,
 		CatchUp:     envInt("CATCH_UP_SECONDS", 60),
 		Timeout:     envInt("REQUEST_TIMEOUT", 90),
 		Concurrency: envInt("CONCURRENCY", 6),
@@ -58,83 +60,18 @@ func defaults() store.Settings {
 }
 
 func main() {
-	dataDir := envOr("DATA_DIR", "/data")
-	cmd := "serve"
-	if len(os.Args) > 1 {
-		cmd = os.Args[1]
-	}
-	switch cmd {
-	case "serve":
-		os.Exit(serve(dataDir))
-	case "healthcheck":
-		os.Exit(healthcheck(dataDir))
-	case "add-account":
-		args := os.Args[2:]
-		if len(args) < 2 || len(args) > 4 || (len(args) == 4 && args[1] != "codex") {
-			usage()
-			os.Exit(2)
-		}
-		var model, effort string
-		if len(args) >= 3 {
-			model = args[2]
-		}
-		if len(args) == 4 {
-			effort = args[3]
-		}
-		if err := addAccount(dataDir, args[0], args[1], model, effort); err != nil {
-			fmt.Fprintf(os.Stderr, "add-account: %v\n", err)
-			os.Exit(1)
-		}
-	case "import-credentials":
-		if len(os.Args) != 3 {
-			usage()
-			os.Exit(2)
-		}
-		if err := importCredentials(dataDir, os.Args[2]); err != nil {
-			fmt.Fprintf(os.Stderr, "import-credentials: %v\n", err)
-			os.Exit(1)
-		}
-	default:
-		usage()
-		os.Exit(2)
-	}
-}
-
-func usage() {
-	fmt.Fprintln(os.Stderr, "usage: awsched [serve | healthcheck | add-account ID codex [MODEL [EFFORT]] | add-account ID claude [MODEL] | add-account ID custom | import-credentials ID < FILE]")
+	syscall.Umask(0o077)
+	c := cli{dataDir: envOr("DATA_DIR", "/data"), in: os.Stdin, out: os.Stdout, errOut: os.Stderr}
+	os.Exit(c.run(os.Args[1:]))
 }
 
 func dbPath(dataDir string) string { return filepath.Join(dataDir, "state.db") }
 
-func healthcheck(dataDir string) int {
-	st, err := store.Open(dbPath(dataDir), true)
-	if err != nil {
-		fmt.Println("unhealthy:", err)
-		return 1
+func (c cli) openWrite() (*store.Store, error) {
+	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
+		return nil, err
 	}
-	defer st.Close()
-	settings, err := st.LoadSettings(defaults(), false)
-	if err == nil {
-		var cfg engine.Config
-		if cfg, err = engine.BuildConfig(settings); err == nil {
-			problems, enabled, herr := engine.Health(st, dataDir, cfg, time.Now())
-			if herr != nil {
-				err = herr
-			} else if len(problems) > 0 {
-				parts := make([]string, len(problems))
-				for i, p := range problems {
-					parts[i] = p.ID + ": " + p.Reason
-				}
-				fmt.Println("unhealthy: " + strings.Join(parts, "; "))
-				return 1
-			} else {
-				fmt.Printf("healthy: %d enabled account(s)\n", enabled)
-				return 0
-			}
-		}
-	}
-	fmt.Println("unhealthy:", err)
-	return 1
+	return store.Open(dbPath(c.dataDir), false)
 }
 
 // lockDaemon blocks (as a standby) until this process owns the data volume,
@@ -161,63 +98,22 @@ func lockDaemon(ctx context.Context, dataDir string) (*os.File, error) {
 	}
 }
 
-func addAccount(dataDir, id, providerName, model, effort string) error {
-	if !store.ValidID(id) {
-		return fmt.Errorf("invalid id %q: use lowercase letters, digits, '-' or '_' (max 64)", id)
-	}
-	spec, ok := provider.Get(providerName)
-	if !ok {
-		return fmt.Errorf("unknown provider %q", providerName)
-	}
-	if spec.Name == "custom" && model != "" {
-		return errors.New("set the custom model in the imported credentials JSON")
-	}
-	if model == "" {
-		model = spec.DefaultModel
-	}
-
-	syscall.Umask(0o077)
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return err
-	}
-	st, err := store.Open(dbPath(dataDir), false)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	if spec.Name == "codex" && effort == "" {
-		settings, err := st.LoadSettings(defaults(), false)
+func loadStartupConfig(st *store.Store) (engine.Config, error) {
+	var cfg engine.Config
+	err := st.SeedSettings(defaults(), func(s store.Settings) error {
+		var err error
+		cfg, err = validateSettings(s)
 		if err != nil {
-			return err
+			return fmt.Errorf("invalid scheduler settings (see awsched config set --help): %w", err)
 		}
-		effort = settings.Effort
-	}
-	return st.CreateAccount(store.Account{
-		ID: id, Provider: spec.Name, Model: model, Effort: effort, Enabled: true,
+		return nil
 	})
+	return cfg, err
 }
 
-func importCredentials(dataDir, id string) error {
-	st, err := store.Open(dbPath(dataDir), true)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	account, err := st.GetAccount(id)
-	if err != nil {
-		return fmt.Errorf("account %q: %w", id, err)
-	}
-	if _, ok := provider.Get(account.Provider); !ok {
-		return fmt.Errorf("JSON import is not supported for %s", account.Provider)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return provider.ImportCredentials(ctx, dataDir, id, account.Provider, os.Stdin)
-}
-
-func serve(dataDir string) int {
+func (c cli) serve() int {
+	dataDir := c.dataDir
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
-	syscall.Umask(0o077)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -246,16 +142,17 @@ func serve(dataDir string) int {
 		return 1
 	}
 	defer st.Close()
-	settings, err := st.LoadSettings(defaults(), true)
+	cfg, err := loadStartupConfig(st)
 	if err != nil {
 		log.Printf("scheduler stopped: %v", err)
 		return 1
 	}
-	cfg, err := engine.BuildConfig(settings)
+	release, err := c.activateSettings(st, cfg.Settings)
 	if err != nil {
-		log.Printf("invalid stored settings (fix them in %s): %v", dbPath(dataDir), err)
+		log.Printf("cannot publish active scheduler settings: %v", err)
 		return 1
 	}
+	defer release()
 	eng := engine.New(st, dataDir, cfg)
 	eng.Logf = log.Printf
 	log.Printf("starting: times=%s tz=%s timeout=%ds catch_up=%ds concurrency=%d",

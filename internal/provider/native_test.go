@@ -331,7 +331,7 @@ func TestOpenAIRefreshRejectionAndRecovery(t *testing.T) {
 				}
 			}
 			if tc.terminal {
-				if grants != 1 || !strings.Contains(CredentialProblem(dir, "a", codexSpec), "import-credentials") {
+				if grants != 1 || !strings.Contains(CredentialProblem(dir, "a", codexSpec), "account credentials replace") {
 					t.Fatal("terminal rejection was not persisted for health and subsequent requests")
 				}
 			} else if got := string(credentialBytes(t, dir, "a/auth.json")); grants != 2 || got != tc.raw {

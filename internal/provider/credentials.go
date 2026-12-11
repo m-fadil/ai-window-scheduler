@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,7 +103,7 @@ func openCredential(root *os.Root, id, name string) (*os.Root, string, error) {
 	}
 	entry, ok := entries[id]
 	if !ok {
-		return nil, "", errors.New("credentials missing; use awsched import-credentials")
+		return nil, "", errors.New("credentials missing; use awsched account credentials replace")
 	}
 	if entry.Provider != name {
 		return nil, "", errors.New("credentials provider does not match the registered account")
@@ -128,10 +129,120 @@ func readCredential(dir, id, name string) (json.RawMessage, error) {
 	return readPrivate(account, file)
 }
 
-// ImportCredentials saves the provider's original JSON bytes in its account folder.
-func ImportCredentials(ctx context.Context, dir, id, name string, input io.Reader) error {
-	path, err := accountCredentialPath(id, name)
+// OperationalCredentials contains validated original credential file bytes.
+type OperationalCredentials struct {
+	name string
+	raw  json.RawMessage
+}
+
+// Digest identifies the exact bytes of a pending import without storing them in SQLite.
+func (c OperationalCredentials) Digest() [sha256.Size]byte { return sha256.Sum256(c.raw) }
+
+// ReadOperationalCredentials reads at most the credential size limit and
+// validates credentials locally, without contacting the provider.
+func ReadOperationalCredentials(name string, input io.Reader) (OperationalCredentials, error) {
+	raw, err := readBounded(input, maxCredentials)
 	if err != nil {
+		return OperationalCredentials{}, fmt.Errorf("read credentials: %w", err)
+	}
+	if err := validateOperationalCredentials(name, raw); err != nil {
+		return OperationalCredentials{}, err
+	}
+	return OperationalCredentials{name: name, raw: raw}, nil
+}
+
+func validateOperationalCredentials(name string, raw json.RawMessage) error {
+	switch name {
+	case codexSpec.Name:
+		_, err := parseCodexAuth(raw)
+		return err
+	case claudeSpec.Name:
+		_, err := claudeAPIKey(raw)
+		return err
+	case customSpec.Name:
+		_, err := parseCustom(raw)
+		return err
+	default:
+		return errors.New("unknown credential provider")
+	}
+}
+
+// LockedAccountCredentials is valid only for the duration of the callback
+// passed to WithAccountCredentials.
+type LockedAccountCredentials struct {
+	root *os.Root
+	id   string
+	ctx  context.Context
+}
+
+// WithAccountCredentials serializes account management and credential
+// updates (including OAuth refresh) for id across processes.
+func WithAccountCredentials(ctx context.Context, dir, id string, fn func(*LockedAccountCredentials) error) error {
+	if !store.ValidID(id) {
+		return errors.New("invalid credential account ID")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return withCredentialLock(ctx, root, accountLock(id), func() error {
+		return fn(&LockedAccountCredentials{root: root, id: id, ctx: ctx})
+	})
+}
+
+// Check verifies the indexed credential file is locally usable.
+func (a *LockedAccountCredentials) Check(name string) error {
+	account, file, err := openCredential(a.root, a.id, name)
+	if err != nil {
+		return err
+	}
+	defer account.Close()
+	raw, err := readPrivate(account, file)
+	if err != nil {
+		return err
+	}
+	return validateOperationalCredentials(name, raw)
+}
+
+// Write atomically publishes the validated credential bytes.
+func (a *LockedAccountCredentials) Write(credentials OperationalCredentials) error {
+	return a.write(credentials.name, credentials.raw)
+}
+
+func (a *LockedAccountCredentials) write(name string, raw json.RawMessage) error {
+	path, err := accountCredentialPath(a.id, name)
+	if err != nil {
+		return err
+	}
+	// Never hold the index lock while waiting for an account's OAuth refresh.
+	return withCredentialLock(a.ctx, a.root, indexLock, func() error {
+		entries, err := migrateCredentialIndex(a.root)
+		if err != nil {
+			return err
+		}
+		account, err := credentialDir(a.root, a.id, true)
+		if err != nil {
+			return err
+		}
+		defer account.Close()
+		if err := writePrivate(account, filepath.Base(path), raw); err != nil {
+			return err
+		}
+		if entry := entries[a.id]; entry.Provider == name && entry.File == path && len(entry.Creds) == 0 {
+			// The account directory or index may have been renamed by a
+			// previous attempt that failed before syncing the parent.
+			return syncDir(a.root)
+		}
+		entries[a.id] = credentialEntry{Provider: name, File: path}
+		return writeIndex(a.root, entries)
+	})
+}
+
+// ImportCredentials archives the original JSON bytes in the account folder.
+// Unlike operator commands, it permits Claude Code OAuth for legacy imports.
+func ImportCredentials(ctx context.Context, dir, id, name string, input io.Reader) error {
+	if _, err := accountCredentialPath(id, name); err != nil {
 		return err
 	}
 	raw, err := readBounded(input, maxCredentials)
@@ -142,42 +253,13 @@ func ImportCredentials(ctx context.Context, dir, id, name string, input io.Reade
 	if json.Unmarshal(raw, &object) != nil || len(object) == 0 {
 		return errors.New("import must be a non-empty JSON object")
 	}
-	switch name {
-	case codexSpec.Name:
-		if _, err := parseCodexAuth(raw); err != nil {
-			return err
-		}
-	case customSpec.Name:
-		if _, err := parseCustom(raw); err != nil {
+	if name != claudeSpec.Name {
+		if err := validateOperationalCredentials(name, raw); err != nil {
 			return err
 		}
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	// Never hold the index lock while waiting for an account's OAuth refresh.
-	return withCredentialLock(ctx, root, accountLock(id), func() error {
-		return withCredentialLock(ctx, root, indexLock, func() error {
-			entries, err := migrateCredentialIndex(root)
-			if err != nil {
-				return err
-			}
-			account, err := credentialDir(root, id, true)
-			if err != nil {
-				return err
-			}
-			defer account.Close()
-			if err := writePrivate(account, filepath.Base(path), raw); err != nil {
-				return err
-			}
-			if entry := entries[id]; entry.Provider == name && entry.File == path && len(entry.Creds) == 0 {
-				return nil
-			}
-			entries[id] = credentialEntry{Provider: name, File: path}
-			return writeIndex(root, entries)
-		})
+	return WithAccountCredentials(ctx, dir, id, func(a *LockedAccountCredentials) error {
+		return a.write(name, raw)
 	})
 }
 
@@ -331,6 +413,10 @@ func writePrivate(root *os.Root, path string, data []byte) error {
 	if err := root.Rename(tmp, path); err != nil {
 		return err
 	}
+	return syncDir(root)
+}
+
+func syncDir(root *os.Root) error {
 	d, err := root.Open(".")
 	if err != nil {
 		return err

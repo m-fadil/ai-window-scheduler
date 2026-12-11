@@ -1,167 +1,235 @@
-# AI window scheduler
+# AI Window Scheduler
 
-Satu binary Go, banyak akun. Pada setiap slot (default **07.59 dan 13.00
-Asia/Jakarta**) scheduler mengirim satu request ringan per akun. Codex, Claude,
-dan endpoint OpenAI-compatible dipanggil langsung lewat HTTP(S). Respons sukses
-tidak membuktikan window kuota baru dimulai.
+`awsched` is a Linux command-line scheduler that sends a lightweight inference request per enabled account at configured daily times. It supports OpenAI Codex and Responses, Anthropic Claude Messages, and gateways that implement OpenAI Chat Completions.
 
-## Menjalankan
+Use it when you want several provider accounts to make scheduled requests without running separate jobs or installing vendor CLIs. The default schedule is **07:59 and 13:00 in `Asia/Jakarta`**. A successful request does not prove that a provider's quota window started or reset. Requests can use quota or incur API charges.
 
-Image default berbasis `scratch`: hanya binary `awsched` dan sertifikat TLS.
-Tidak ada server HTTP, shell, binary Codex, atau binary Claude. Untuk binary
-Linux terpisah, host perlu menyediakan sertifikat CA:
+## Features
+
+- Daily schedules with an IANA time zone, bounded concurrency, a configurable catch-up window, and staggered starts.
+- Durable, per-account slot claims in SQLite. A claimed slot is not retried after failure or restart.
+- Account onboarding, credential replacement, configuration, status, and run history through one CLI.
+- Local health checks and JSON status without calling providers; optional failure webhooks.
+- A minimal, non-root Docker image. There is no web UI, listening port, or inbound HTTP API.
+
+## Installation and quick start
+
+Clone the repository:
+
+```sh
+git clone https://github.com/m-fadil/ai-window-scheduler.git
+cd ai-window-scheduler
+```
+
+You need credentials for a [supported provider](#providers-and-credentials) and outbound network access to that provider. Choose a native binary or Docker.
+
+### Build and run on Linux
+
+Install **Go 1.27.4 or later** (see [`go.mod`](go.mod)) and make sure the host has a CA certificate bundle for HTTPS. No C compiler, external SQLite installation, or vendor CLI is required to build or run `awsched`.
+
+```sh
+go mod download
+CGO_ENABLED=0 go build -trimpath -o awsched ./cmd/awsched
+export DATA_DIR="$HOME/.local/share/awsched"
+./awsched --help
+```
+
+Create a private `auth.json` using an [OpenAI API key or an existing supported Codex credential](#providers-and-credentials). This example explicitly selects a non-reasoning model; use a model available to your credentials.
+
+```sh
+./awsched account add codex-1 --provider codex --credentials ./auth.json \
+  --model gpt-4.1 --effort off
+./awsched serve
+```
+
+`serve` runs in the foreground. In another terminal, use the same `DATA_DIR` and run `./awsched status`. Running `awsched` without arguments prints help, not a background service.
+
+### Deploy with Docker Compose
+
+Install Docker Engine and the Docker Compose plugin. Go is included in the build stage of the [Dockerfile](Dockerfile). Build the image locally:
 
 ```sh
 docker build -t ai-window-scheduler:local .
-# atau, tanpa Docker:
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o awsched ./cmd/awsched
 ```
 
-Compose ada di `docker-stacks/ai-window-scheduler`, bukan di repo ini. Gunakan
-tag yang sama dengan `AI_WINDOW_SCHEDULER_IMAGE`; hapus pemetaan `ports:` serta
-variabel `LISTEN` dan `ADMIN_TOKEN` dari konfigurasi lama. Compose tidak
-membangun image. Volume `/data` dimiliki UID 1000 di container.
+The repository does not ship a Compose file. Save this example as `compose.yaml` in your deployment directory:
+
+```yaml
+services:
+  scheduler:
+    image: ai-window-scheduler:local
+    restart: unless-stopped
+    volumes:
+      - scheduler-data:/data
+    healthcheck:
+      test: ["CMD", "awsched", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  scheduler-data:
+```
 
 ```sh
-cd ../docker-stacks/ai-window-scheduler
 docker compose up -d
-docker compose exec scheduler awsched add-account codex-1 codex
-docker compose exec -T scheduler awsched import-credentials codex-1 < /path/to/auth.json
+docker compose exec -T scheduler awsched account add codex-1 \
+  --provider codex --credentials - --model gpt-4.1 --effort off < ./auth.json
+docker compose exec scheduler awsched status
 ```
 
-## Akun dan kredensial
+The example reads `auth.json` on the **host** and passes it through stdin. Do not add it to the image. The `scratch` image starts `awsched serve`, runs as UID/GID `1000:1000`, and contains no shell. If you use a bind mount instead of the named volume, make sure that UID can write to `/data`. Use persistent local storage that supports SQLite WAL and file locks. Keep the volume when recreating the container; `docker compose down -v` deletes it, including credentials and history.
 
-Daftarkan akun dengan `awsched add-account ID codex [MODEL [EFFORT]]`,
-`awsched add-account ID claude [MODEL]`, atau `awsched add-account ID custom`, lalu impor JSON dengan
-`awsched import-credentials ID < FILE`. Tidak ada fitur login. Impor ulang
-mengganti file akun tersebut saja. Jangan taruh token di argumen perintah,
-source control, atau image.
+To label a build, pass `--build-arg VERSION=YOUR_VERSION` and inspect it with `docker compose exec scheduler awsched --version`. Without a build argument the image reports `dev`. Docker health status alone does not restart an unhealthy container.
 
-`/data/credentials.json` adalah indeks per ID. Path di dalamnya relatif terhadap
-`DATA_DIR`. Entri yang sudah dimigrasikan tidak memuat token. Impor menyimpan
-isi asli tanpa mengubah format; direktori akun dibuat dengan mode `0700` dan file
-ditulis atomik dengan mode `0600`.
+## Providers and credentials
 
-```json
-{
-  "codex-1": {"provider": "codex", "file": "codex-1/auth.json"},
-  "codex-2": {"provider": "codex", "file": "codex-2/auth.json"},
-  "claude-1": {"provider": "claude", "file": "claude-1/.credentials.json"},
-  "gateway-1": {"provider": "custom", "file": "gateway-1/custom-credentials.json"}
-}
-```
+| Provider | Credential JSON | Request destination |
+| --- | --- | --- |
+| `codex` | `api_key` or `OPENAI_API_KEY` in a JSON object | OpenAI Responses API; API billing applies. |
+| `codex` | A Codex `auth.json` with ChatGPT access and refresh tokens and an account ID | ChatGPT Codex backend. This is not a public API and may change. |
+| `codex` | An existing [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) grant with the plan-use scope `chatgpt.tokens.use.direct` | OpenAI Responses API using the ChatGPT grant. |
+| `claude` | A Claude Console key as `api_key` or `ANTHROPIC_API_KEY` in a JSON object | Anthropic Messages API; separate from Claude subscription usage. Claude Code OAuth is not accepted for inference. |
+| `custom` | `base_url`, `model`, and `api_key` | An OpenAI-compatible Chat Completions gateway. |
 
-- **Codex:** `auth.json` dengan token ChatGPT memakai endpoint Codex yang
-  dirujuk [9RouterX](https://github.com/yanstd888/9routerx). Endpoint ini bukan
-  API publik dan dapat berubah. Token yang dirotasi ditulis ke `auth.json`
-  akun tersebut tanpa mengubah indeks atau file akun lain.
-  Setelah pindah, jangan pakai sesi yang sama di CLI lama atau di beberapa ID.
-  Jika token refresh ditolak permanen, login ulang dan impor kredensial baru.
-  `OPENAI_API_KEY` atau `api_key` memakai Responses API dengan tagihan API.
-  Untuk model tanpa reasoning, gunakan `awsched add-account ID codex MODEL off`.
-  Untuk akun yang sudah terdaftar, set `accounts.effort` ke `off`.
-  Rekaman OAuth yang sudah diterbitkan lewat [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
-  juga dapat diimpor dan memakai Responses API dengan kuota ChatGPT.
-- **Claude:** impor mempertahankan `claudeAiOauth` tetapi tidak memakai token
-  itu untuk request. Integrasi [Claude Messages](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
-  membutuhkan key Claude Console (`api_key` atau `ANTHROPIC_API_KEY` di objek
-  yang diimpor). Tagihan API terpisah dari kuota langganan. Tidak ada fallback
-  otomatis ke key yang tidak Anda sediakan.
+The scheduler does not issue credentials or run an interactive login. For an OpenAI API key, an example `auth.json` is `{"api_key":"sk-REPLACE_ME"}`. Replace placeholders only in a private local file. Provider credential field names in the table are **JSON keys**, not environment variables read by the scheduler. The built-in models for new `codex` and `claude` accounts are `gpt-6.2-sol` and `claude-haiku-4-5`, respectively. Override the model if it is unavailable to your account. For models that do not accept a reasoning parameter, set `--effort off` when adding or editing the Codex account.
 
-### Provider custom
-
-Gunakan gateway yang kompatibel dengan OpenAI Chat Completions. Simpan alamat
-dasar, model, dan API key di file JSON privat:
+For a custom gateway, save a private `custom-credentials.json`:
 
 ```json
 {
   "base_url": "https://gateway.example/v1",
-  "model": "nama-model",
-  "api_key": "GANTI_DENGAN_API_KEY"
+  "model": "your-gateway-model",
+  "api_key": "REPLACE_ME"
 }
 ```
 
 ```sh
-awsched add-account gateway-1 custom
-awsched import-credentials gateway-1 < custom-credentials.json
+./awsched account add gateway-1 --provider custom --credentials ./custom-credentials.json
 ```
 
-Scheduler menambahkan `/chat/completions` ke `base_url` dan mengirim API key
-sebagai Bearer token. Gunakan HTTPS kecuali endpoint berada di jaringan privat
-yang Anda percayai. Redirect tidak diikuti. Untuk mengubah model atau key,
-impor ulang JSON akun tersebut.
+The scheduler appends `/chat/completions` to `base_url` and sends the key as a bearer token. Use HTTPS unless you operate a trusted private endpoint. Do not include userinfo, a query, or a fragment in `base_url`. Provider redirects are not followed. To change a custom model or key, replace the credential file for that account through the CLI.
 
-Akun lama dengan provider yang sudah dihapus tidak otomatis dikonversi.
-Daftarkan akun custom baru dan nonaktifkan akun lama (`enabled=0` di tabel
-`accounts`) agar riwayat akun lama tetap tersimpan.
+Keep `DATA_DIR` and its backups private. The scheduler creates account directories with mode `0700` and writes credentials atomically with mode `0600`. For Codex OAuth, refreshed tokens are saved to the scheduler's account file, not to the host file you originally imported. Do not share the same rotating session with another account ID or CLI. If a refresh token is permanently rejected, reauthenticate with the provider and replace the account's credentials. Treat daemon logs as private too: successful requests can log a reply excerpt.
 
-## Migrasi
+## CLI reference
 
-Hentikan scheduler lama, cadangkan volume, lalu gunakan image baru dengan
-volume yang sama. Akun, pengaturan, dan riwayat di `state.db` tetap dipakai.
-Saat `serve` pertama kali berjalan, objek `creds` dari indeks lama dipindahkan
-ke file masing-masing akun yang didukung. Entri untuk provider yang sudah
-dihapus tetap disimpan dalam indeks privat, tetapi tidak menghalangi migrasi akun
-lain. Jika file tujuan sudah ada dan isinya berbeda, migrasi berhenti tanpa
-menimpanya.
+The examples below use `awsched` on `PATH`; use `./awsched` for a binary built in the checkout. Run `awsched COMMAND --help` for command-specific options.
 
-Jika kredensial lama hanya ada di volume `/data/acc/<id>/`, salin dulu dari
-container lama yang sudah dihentikan, **sebelum mengganti container**. Jalankan
-dari direktori Compose dan sesuaikan nama layanan dan ID:
+| Command | Purpose |
+| --- | --- |
+| `awsched serve` | Run the scheduler in the foreground. |
+| `awsched status [ID] [--json]` | Show daemon state, the next active slot, local credential status, and recent outcomes. A report can succeed even if an account is unhealthy. |
+| `awsched account add ID --provider NAME --credentials FILE` | Register and enable an account after storing validated credentials. Accepts `-` for stdin. |
+| `awsched account credentials replace ID --credentials FILE` | Replace credentials without changing provider, account settings, or history. Accepts `-` for stdin. |
+| `awsched account set ID [--model MODEL] [--effort EFFORT] [--prompt TEXT]` | Edit request settings. Model overrides apply to Codex and Claude; effort applies only to Codex. Use `--prompt=''` to inherit the scheduler prompt. |
+| `awsched account enable ID` / `awsched account disable ID` | Enable or pause scheduling without deleting account data. An already-claimed request may finish. Re-enabling does not catch up slots from the pause. |
+| `awsched config show [--json]` / `awsched config set [OPTIONS]` | Inspect or update scheduler settings. |
+| `awsched history ID [--limit N]` | Show up to 200 recent attempts (20 by default) without dumping reply bodies. |
+| `awsched healthcheck` | Exit `0` when healthy or `1` if the daemon is inactive or an enabled account has a health issue. |
+| `awsched --version` | Print the binary version or build revision. |
+
+Account IDs are 1–64 lowercase ASCII letters, digits, hyphens, or underscores and must start with a letter or digit. `account add` never replaces a registered account. If an interrupted addition appears as `pending`, fix the underlying error and retry with the same provider, original credential file contents, and any explicit model or effort overrides. If the original file is no longer available, add `--restart-pending` to retry the unfinished registration with fresh credentials for the same provider. Pending accounts are not scheduled. An `available` credential status only means the local check passed; it does not confirm provider access.
+
+## Configuration
+
+`DATA_DIR` selects the directory containing `state.db`, the credential index, and per-account files. It defaults to `/data`; use the same path for the daemon and CLI. The remaining environment variables supply initial values for settings that are not already stored in SQLite. If a value is already stored, changing its environment variable does not override it.
+
+| Environment variable | Built-in default | Setting or meaning |
+| --- | --- | --- |
+| `DATA_DIR` | `/data` | Writable data directory shared by the daemon and CLI. |
+| `SCHEDULE_TIMES` | `07:59,13:00` | `--times`: comma-separated daily times in 24-hour `HH:MM` format. |
+| `TZ` | `Asia/Jakarta` | `--tz`: explicit schedule time zone, such as `UTC` or `Europe/London`. `Local` is not supported. |
+| `CATCH_UP_SECONDS` | `60` | `--catch-up`: nonnegative window for starting a late slot, in seconds. |
+| `REQUEST_TIMEOUT` | `90` | `--timeout`: positive request deadline in seconds, including OAuth refresh when needed. |
+| `CONCURRENCY` | `6` | `--concurrency`: maximum parallel accounts, at least `1`. |
+| `START_STAGGER_SECONDS` | `3` | `--jitter`: nonnegative start delay ceiling in seconds, capped at half the catch-up window. |
+| `PROMPT` | `Reply only OK. Do not use tools.` | `--prompt`: nonempty default prompt for accounts without an override. |
+| `EFFORT` | `low` | `--effort`: default for new Codex accounts. `off` omits the reasoning parameter. |
+
+Optional `.env` example for a local shell. The binary does not load `.env`
+itself. To use a trusted local file, run `set -a; . ./.env; set +a` before
+starting the scheduler.
+
+```dotenv
+DATA_DIR="$HOME/.local/share/awsched"
+SCHEDULE_TIMES=07:59,13:00
+TZ=Asia/Jakarta
+CATCH_UP_SECONDS=60
+REQUEST_TIMEOUT=90
+CONCURRENCY=6
+START_STAGGER_SECONDS=3
+PROMPT="Reply only OK. Do not use tools."
+EFFORT=low
+```
+
+Update persisted settings through the CLI. For Codex, the CLI accepts `off`, `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`; the selected provider model determines which values it supports.
 
 ```sh
-docker compose stop scheduler
+awsched config set --times 08:00,14:00 --tz UTC --timeout 60
+awsched config show --json
+```
+
+Changes are validated together and take effect when `serve` is restarted (`docker compose restart scheduler` for the example deployment). `config show --json` distinguishes `stored` from `active`; `active` is `null` when the daemon is stopped. Status and health checks continue to use the active schedule until restart.
+
+To receive failure notifications, put a webhook URL in a private file and run `awsched config set --webhook-file ./webhook-url.txt`. Use `--webhook-file -` for stdin or `--clear-webhook` to remove it, then restart. The scheduler makes a best-effort JSON `POST` with `account`, `event` (`failed` or `missed`), `message`, and `text`. It does not retry delivery. `config show` reports whether a webhook is configured without exposing the URL.
+
+## Scheduling and upgrades
+
+- A slot is claimed durably before inference. There is **at most one scheduler attempt per account per slot**, not a guarantee of provider delivery or completion. Restarting or moving the clock backward does not replay a claimed slot.
+- The scheduler can pick up a recent unclaimed slot after restart within the catch-up window. It does not replay a backlog. Older tracked slots can be recorded as missed; limited concurrency can make later accounts miss the window.
+- Changing the slot times or time zone restarts schedule tracking without deleting history. A data-directory lock allows only one active scheduler per volume.
+- Provider response reads are capped at 1 MiB. An HTTP success status without a
+  completed text response is not a successful run.
+
+When upgrading from an older deployment, stop the old daemon, back up its data volume, and reuse that volume. On startup, `serve` moves inline credentials for supported providers out of the legacy `credentials.json` index. It preserves entries for removed providers and stops rather than overwriting a conflicting destination file. Disable obsolete accounts with `awsched account disable ID` to keep their history without scheduling them.
+
+If credentials exist only in the older `/data/acc/<id>/` layout, copy them from
+the stopped container **before replacing it**. Run the following in a private
+directory, with the old Compose deployment selected:
+
+```sh
 umask 077
-backup=$(mktemp -d)
-docker compose cp scheduler:/data/acc/codex-1/auth.json "$backup/codex-auth.json"
-docker compose cp scheduler:/data/acc/claude-1/.credentials.json "$backup/claude-credentials.json"
+docker compose cp scheduler:/data/acc/codex-1/auth.json ./auth.json
 ```
 
-Setelah konfigurasi Compose menunjuk ke image baru, impor kembali sebelum
-menyalakan scheduler:
+After pointing Compose at the new image and the existing data volume, import the
+file for the existing account:
 
 ```sh
-docker compose run --rm --no-deps -T scheduler import-credentials codex-1 < "$backup/codex-auth.json"
-docker compose run --rm --no-deps -T scheduler import-credentials claude-1 < "$backup/claude-credentials.json"
-docker compose up -d
+docker compose run --rm --no-deps -T scheduler account credentials replace codex-1 \
+  --credentials - < ./auth.json
 ```
 
-Akun Claude dengan OAuth saja akan `unhealthy` sampai diberi API key atau
-dinonaktifkan. Jika model lama tidak tersedia, perbarui kolom `model` pada tabel
-`accounts` sebelum start.
+Use a Claude Console API key rather than re-importing an OAuth-only Claude Code
+file. Replace any old no-argument daemon invocations with `awsched serve`.
 
-## Pengaturan dan jaminan pengiriman
+## Development and testing
 
-Environment mengisi nilai awal yang belum tersimpan: `SCHEDULE_TIMES`, `TZ`,
-`CATCH_UP_SECONDS` (60), `REQUEST_TIMEOUT` (90), `CONCURRENCY` (6),
-`START_STAGGER_SECONDS` (3), `PROMPT`, dan `EFFORT`. `DATA_DIR` menentukan
-lokasi data (default `/data`). Pengaturan tersimpan tetap berlaku. Untuk
-mengubahnya, hentikan scheduler, cadangkan `state.db`, lalu ubah tabel
-`settings` dengan SQLite. Webhook opsional mengirim satu POST JSON
-`{account,event,message,text}` ketika slot gagal atau terlewat, tanpa retry.
-Prompt, status aktif, dan model bawaan akun Codex/Claude ada di tabel `accounts`.
-Effort hanya berlaku untuk Codex. Model provider custom berasal dari JSON impor.
+The application uses Go's standard library for HTTP, CLI parsing, and scheduling, and [`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite) for pure-Go SQLite access. Tests use the standard Go test tools, temporary databases, and local or stub HTTP transports; they do not require real provider credentials.
 
-- Slot dapat dimulai selama jendela catch-up, termasuk setelah restart. Slot
-  lama yang sudah dilacak dicatat terlewat dan tidak diulang.
-- Claim disimpan ke SQLite (`synchronous=FULL`) sebelum inference. Slot yang
-  diklaim tidak diulang walaupun proses mati sebelum menyimpan respons.
-- Start tiap akun diacak hingga setengah jendela catch-up. Batas konkurensi
-  bisa membuat akun di batch terakhir melewati jendela itu.
-- Lock daemon mencegah dua scheduler memakai volume yang sama secara aktif.
-  Perubahan jam mundur tidak mengulang slot. Perubahan jam jadwal atau zona
-  waktu memulai ulang pelacakan, tanpa menghapus riwayat.
-- Timeout mencakup refresh dan inference; respons HTTP dibatasi 1 MiB.
-  Respons tanpa hasil akhir yang valid dianggap gagal.
-
-`awsched healthcheck` membaca status slot dan kredensial lokal tanpa request
-ke provider. Status `unhealthy` tidak dengan sendirinya memicu restart.
-Riwayat 200 request terakhir per akun disimpan di `state.db`.
-
-## Pengembangan
+```text
+cmd/awsched/       CLI, daemon startup, account and settings commands
+internal/engine/   Scheduling loop, slot claims, health checks, and webhooks
+internal/provider/ Provider requests, credential storage, and OAuth refresh
+internal/schedule/ Daily time parsing and slot calculations
+internal/store/    SQLite settings, accounts, slot state, and run history
+Dockerfile         Multi-stage build and minimal runtime image
+```
 
 ```sh
-go vet ./... && go test ./...
+go test ./...
+go vet ./...
+go test -cover ./...
 ```
 
-Tes lokal tidak menggunakan akun atau kuota provider sungguhan.
+## Contributing
+
+Fork the repository, create a branch, and open a pull request that explains the
+change and how it was tested. Run `gofmt` on changed Go files and include
+regression coverage for changes to scheduling, credentials, or the CLI. Use
+synthetic credentials in examples and tests.
+
+## License
+
+This repository does not currently contain a license file. Do not assume that an open-source license has been granted.
