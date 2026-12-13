@@ -34,8 +34,8 @@ func parseCustom(raw json.RawMessage) (customConfig, error) {
 	if cfg.Model == "" {
 		return cfg, errors.New("custom model is required")
 	}
-	if cfg.APIKey == "" || strings.ContainsAny(cfg.APIKey, " \t\r\n") {
-		return cfg, errors.New("custom api_key must be a non-empty bearer token without whitespace")
+	if !validHeaderCredential(cfg.APIKey) {
+		return cfg, errors.New("custom api_key must be a non-empty bearer token without whitespace or control characters")
 	}
 	cfg.endpoint = strings.TrimRight(u.String(), "/") + "/chat/completions"
 	return cfg, nil
@@ -46,10 +46,20 @@ func runCustom(ctx context.Context, client *http.Client, raw json.RawMessage, pr
 	if err != nil {
 		return "", "", err
 	}
-	data, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"model": cfg.Model, "stream": false,
 		"messages": []map[string]string{{"role": "user", "content": prompt}},
-	})
+	}
+	// Gateways often namespace models (e.g. openai/o3-mini). Use the legacy
+	// field for generic Chat Completions servers, but not OpenAI reasoning models.
+	model := cfg.Model[strings.LastIndexByte(cfg.Model, '/')+1:]
+	family, _, _ := strings.Cut(model, "-")
+	if family == "o1" || family == "o3" || family == "o4" || strings.HasPrefix(model, "gpt-5") || strings.HasPrefix(model, "gpt-6") {
+		payload["max_completion_tokens"] = reasoningOutputLimit
+	} else {
+		payload["max_tokens"] = textOutputLimit
+	}
+	data, _ := json.Marshal(payload)
 	body, err := post(ctx, client, cfg.endpoint, "application/json", bytes.NewReader(data), map[string]string{
 		"Authorization": "Bearer " + cfg.APIKey, "Accept": "application/json",
 	})

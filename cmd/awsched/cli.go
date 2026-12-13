@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"runtime/debug"
 	"strings"
 )
@@ -35,11 +36,18 @@ var commands = [...]commandHelp{
 	{"account credentials replace", "Replace credentials for an existing account", "ID --credentials FILE|-", "Use '-' to read credentials from stdin. The registered provider and run history do not change."},
 	{"account enable", "Enable a registered account", "ID", "Requires usable local credentials. Does not make a provider request."},
 	{"account disable", "Pause a registered account", "ID", "Keeps credentials and history. A request already in flight may finish."},
+	{"account test", "Send one real diagnostic request", "ID [--no-refresh]", "Uses the account even if disabled. May consume quota or incur charges. Does not change scheduled slots or history. --no-refresh uses existing credentials without rotating OAuth tokens."},
+	{"account delete", "Permanently remove a stopped scheduler's account", "ID --yes", "Stop the daemon first. Deletes local credentials, settings and history for this ID, not provider-side access or backups."},
+	{"schedule", "Inspect the schedule", "COMMAND", ""},
+	{"schedule preview", "Show upcoming slots without sending requests", "[--count N] [--json]", "Shows 5 slots by default (1–100), using the active schedule or stored settings when stopped."},
+	{"doctor", "Check the volume, SQLite, settings and local credentials", "", "Local checks only. Does not require a running daemon or call providers."},
+	{"backup", "Back up a stopped scheduler to a new private directory", "DIR", "Stop the scheduler first. Backup includes credentials. Choose a new directory outside DATA_DIR."},
+	{"restore", "Restore a backup into an empty DATA_DIR", "DIR", "Stop the scheduler first. Specify the source backup directory. Existing data is never overwritten."},
 	{"config", "View or change scheduler settings", "COMMAND", ""},
 	{"config show", "Show stored and active settings", "[--json]", "Sensitive settings are not printed. The active settings are absent when the scheduler is stopped."},
 	{"config set", "Validate and save scheduler settings", "[OPTIONS]", "Options:\n  --times HH:MM,HH:MM   Daily slot times (default 07:59,13:00)\n  --tz ZONE             IANA time zone (default Asia/Jakarta)\n  --catch-up SECONDS    Late-start window (default 60)\n  --timeout SECONDS     Provider request timeout (default 90)\n  --concurrency N       Parallel accounts (default 6)\n  --jitter SECONDS      Maximum start stagger (default 3)\n  --prompt TEXT         Default prompt\n  --effort EFFORT       Default effort for new Codex accounts\n  --webhook-file FILE|- Read the webhook URL from a file or stdin\n  --clear-webhook       Remove the webhook\n\nRestart a running scheduler to apply changes."},
-	{"history", "Show recent attempts for an account", "ID [--limit N]", "Shows the 20 latest attempts by default (limit: 1–200). Provider reply bodies are not displayed."},
-	{"serve", "Run the scheduler in the foreground", "", "Used by the Docker image. Press Ctrl+C to stop."},
+	{"history", "Show recent attempts for an account", "ID [--limit N] [--json]", "Shows the 20 latest attempts by default (limit: 1–200). Provider reply bodies are not displayed."},
+	{"serve", "Run the scheduler in the foreground", "[--json] [--log-replies]", "Press Ctrl+C to stop. --json selects structured logs. --log-replies includes private response excerpts in logs; disabled by default."},
 	{"healthcheck", "Check running scheduler health for automation", "", "Exit 0 if healthy and 1 if unhealthy. Does not contact providers."},
 }
 
@@ -153,6 +161,19 @@ func helpOnly(args []string) bool {
 	return false
 }
 
+func (c cli) commandLock(command string) (*os.File, error) {
+	switch command {
+	case "backup", "restore", "serve", "config set", "account add", "account set", "account enable", "account disable", "account delete":
+		return nil, nil // Writers lock only after parsing and validating inputs.
+	}
+	lock, err := c.lockDataDir(false)
+	if errors.Is(err, os.ErrNotExist) {
+		// Read-only commands on an uninitialized volume must not create it.
+		return nil, nil
+	}
+	return lock, err
+}
+
 func (c cli) run(args []string) int {
 	if len(args) == 0 || helpOnly(args) {
 		c.help(c.out, "")
@@ -183,6 +204,14 @@ func (c cli) run(args []string) int {
 	if help || cmd.syntax == "COMMAND" || (cmd.syntax == "" && len(rest) != 0) {
 		err = usageError("unexpected argument %q", rest[0])
 	} else {
+		lock, lockErr := c.commandLock(cmd.name)
+		if lockErr != nil {
+			fmt.Fprintf(c.errOut, "awsched %s: %v\n", cmd.name, lockErr)
+			return 1
+		}
+		if lock != nil {
+			defer lock.Close()
+		}
 		switch cmd.name {
 		case "status":
 			err = c.status(rest)
@@ -196,6 +225,18 @@ func (c cli) run(args []string) int {
 			err = c.accountEnable(rest, true)
 		case "account disable":
 			err = c.accountEnable(rest, false)
+		case "account test":
+			err = c.accountTest(rest)
+		case "account delete":
+			err = c.accountDelete(rest)
+		case "doctor":
+			err = c.doctor(rest)
+		case "schedule preview":
+			err = c.schedulePreview(rest)
+		case "backup":
+			err = c.backup(rest)
+		case "restore":
+			err = c.restore(rest)
 		case "config show":
 			err = c.configShow(rest)
 		case "config set":
@@ -203,7 +244,16 @@ func (c cli) run(args []string) int {
 		case "history":
 			err = c.history(rest)
 		case "serve":
-			return c.serve()
+			f := c.flags("serve")
+			asJSON := f.Bool("json", false, "structured logging")
+			logReplies := f.Bool("log-replies", false, "log reply excerpts")
+			if err = parseFlags(f, rest); err == nil {
+				if f.NArg() != 0 {
+					err = usageError("serve takes no positional arguments")
+				} else {
+					return c.serve(*asJSON, *logReplies)
+				}
+			}
 		case "healthcheck":
 			return c.healthcheck()
 		}

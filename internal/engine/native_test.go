@@ -45,15 +45,15 @@ func TestCustomRequestClaimsAndRecordsScheduledSlot(t *testing.T) {
 			`{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],"usage":{"total_tokens":5}}`,
 		))}, nil
 	})
-	if code := h.step("native", "07:59:01", false); code != 0 {
+	if code := h.step("native", "07:59:01"); code != 0 {
 		t.Fatalf("first slot failed: %d", code)
 	}
-	h.step("native", "07:59:02", false)
+	h.step("native", "07:59:02")
 	if requests != 1 {
 		t.Fatalf("HTTP requests=%d, want 1", requests)
 	}
 	runs, err := h.st.ListRuns("native", 1)
-	if err != nil || len(runs) != 1 || !runs[0].OK || runs[0].Reply != "OK" || runs[0].Tokens != "5" {
+	if err != nil || len(runs) != 1 || !runs[0].OK || runs[0].Reply != "" || runs[0].Tokens != "5" {
 		t.Fatalf("invalid custom run history: %+v, error %v", runs, err)
 	}
 	if p := h.problem("native", "07:59:03"); p != "" {

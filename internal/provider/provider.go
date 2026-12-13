@@ -4,7 +4,11 @@ package provider
 import "strconv"
 
 // Params are the per-account request settings.
-type Params struct{ Model, Effort, Prompt string }
+type Params struct {
+	Model, Effort, Prompt string
+	// NoRefresh uses the imported access token even if its advisory expiry has passed.
+	NoRefresh bool
+}
 
 // Spec identifies a provider and its built-in model, if any.
 type Spec struct {

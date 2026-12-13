@@ -28,7 +28,7 @@ func claudeAPIKey(raw json.RawMessage) (string, error) {
 	if auth.APIKey == "" && len(auth.ClaudeOAuth) != 0 {
 		return "", errors.New("imported Claude Code OAuth cannot be used for Claude Messages; supply a Claude Console API key explicitly")
 	}
-	if !strings.HasPrefix(auth.APIKey, "sk-ant-api") {
+	if !strings.HasPrefix(auth.APIKey, "sk-ant-api") || !validHeaderCredential(auth.APIKey) {
 		return "", errors.New("Claude Messages requires a Claude Console API key; Claude Code OAuth is not used")
 	}
 	return auth.APIKey, nil
@@ -44,7 +44,7 @@ func runClaude(ctx context.Context, client *http.Client, raw json.RawMessage, p 
 		model = claudeSpec.DefaultModel
 	}
 	data, _ := json.Marshal(map[string]any{
-		"model": model, "max_tokens": 256,
+		"model": model, "max_tokens": textOutputLimit,
 		"messages": []map[string]string{{"role": "user", "content": p.Prompt}},
 	})
 	body, err := post(ctx, client, claudeURL, "application/json", bytes.NewReader(data), map[string]string{

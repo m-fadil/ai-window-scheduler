@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -68,7 +69,7 @@ type settingsReader interface {
 	Query(string, ...any) (*sql.Rows, error)
 }
 
-func readSettings(db settingsReader, s Settings, active *Settings, replaced *[len(settingsKeys)]bool) (Settings, [len(settingsKeys)]bool, error) {
+func readSettings(db settingsReader, s Settings, active *ActiveSettings, replaced *[len(settingsKeys)]bool) (Settings, [len(settingsKeys)]bool, error) {
 	var present [len(settingsKeys)]bool
 	var foundActive bool
 	rows, err := db.Query("SELECT key, value FROM settings")
@@ -111,6 +112,10 @@ func readSettings(db settingsReader, s Settings, active *Settings, replaced *[le
 			if active != nil {
 				if err := json.Unmarshal([]byte(value), active); err != nil {
 					return Settings{}, present, fmt.Errorf("invalid active settings snapshot")
+				}
+				if active.Webhook != "" {
+					active.WebhookFingerprint = fingerprint(active.Webhook)
+					active.Webhook = ""
 				}
 				foundActive = true
 			}
@@ -213,9 +218,31 @@ func (s *Store) PatchSettings(defaults Settings, patch SettingsPatch, validate f
 	return tx.Commit()
 }
 
+// ActiveSettings stores only a fingerprint for the webhook. A changed or
+// cleared secret must not leave a second copy in the daemon snapshot.
+type ActiveSettings struct {
+	Settings
+	WebhookFingerprint string `json:"webhook_fingerprint,omitempty"`
+}
+
+func fingerprint(value string) string {
+	if value == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+}
+
+func (a ActiveSettings) Matches(v Settings) bool {
+	webhook := v.Webhook
+	v.Webhook = ""
+	return v == a.Settings && a.WebhookFingerprint == fingerprint(webhook)
+}
+
 // SaveActiveSettings publishes a snapshot; it does not indicate daemon liveness.
 func (s *Store) SaveActiveSettings(v Settings) error {
-	data, err := json.Marshal(v)
+	snapshot := ActiveSettings{Settings: v, WebhookFingerprint: fingerprint(v.Webhook)}
+	snapshot.Webhook = ""
+	data, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
 	}
@@ -226,7 +253,7 @@ func (s *Store) SaveActiveSettings(v Settings) error {
 // LoadSettingsWithActive reads both settings from a single SQLite snapshot.
 // The caller must establish that a daemon is active and prevent republishing
 // the active settings until this read completes.
-func (s *Store) LoadSettingsWithActive(defaults Settings) (stored, active Settings, err error) {
+func (s *Store) LoadSettingsWithActive(defaults Settings) (stored Settings, active ActiveSettings, err error) {
 	stored, _, err = readSettings(s.db, defaults, &active, nil)
 	return stored, active, err
 }

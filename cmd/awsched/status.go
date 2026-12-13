@@ -107,7 +107,7 @@ func (c cli) readStatus(id string, now time.Time) (statusReport, error) {
 		}
 		active = &cfg
 		r.Daemon = "running"
-		r.RestartRequired = *view.Active != view.Stored
+		r.RestartRequired = view.RestartRequired
 		if next := schedule.Next(now, cfg.Loc, cfg.Clock); !next.IsZero() {
 			r.NextSlot = &next
 		}
@@ -264,7 +264,7 @@ func runProblemDetail(raw string) string {
 		return "Provider request timed out."
 	case "context canceled":
 		return "Provider request canceled."
-	case "Previous request interrupted; claimed slot will not be retried",
+	case store.RunInterrupted,
 		"Scheduler has not initialized this schedule", "Request exceeded its completion deadline",
 		"provider request transport failed", "OpenAI response failed or was incomplete",
 		"OpenAI stream ended without a completed response", "OpenAI returned no reply text",
@@ -293,6 +293,7 @@ func (c cli) history(args []string) error {
 	id, args, supplied := splitID(args)
 	flags := c.flags("history")
 	limit := flags.Int("limit", 20, "number of recent attempts")
+	asJSON := flags.Bool("json", false, "print JSON")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
@@ -319,14 +320,40 @@ func (c cli) history(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(runs) == 0 {
+	type attempt struct {
+		StartedAt  string `json:"started_at"`
+		Slot       string `json:"slot"`
+		Result     string `json:"result"`
+		DurationMS int64  `json:"duration_ms"`
+		Details    string `json:"details,omitempty"`
+	}
+	records := make([]attempt, 0, len(runs))
+	for _, run := range runs {
+		item := attempt{run.StartedAt, run.Slot, result(&run.OK), run.DurationMS, safeRunProblem(run.Error)}
+		if run.Error == store.RunInProgress {
+			if err := c.withSettingsView(st, func(v settingsView) error {
+				item.Result, item.Details = "running", ""
+				if v.Active == nil {
+					item.Result, item.Details = "interrupted", store.RunInterrupted
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		records = append(records, item)
+	}
+	if *asJSON {
+		return json.NewEncoder(c.out).Encode(records)
+	}
+	if len(records) == 0 {
 		_, err := fmt.Fprintf(c.out, "%s has no request history yet.\n", id)
 		return err
 	}
 	out := tabwriter.NewWriter(c.out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(out, "STARTED\tSLOT\tRESULT\tDURATION\tDETAILS")
-	for _, run := range runs {
-		fmt.Fprintf(out, "%s\t%s\t%s\t%dms\t%s\n", run.StartedAt, run.Slot, result(&run.OK), run.DurationMS, safeRunProblem(run.Error))
+	for _, item := range records {
+		fmt.Fprintf(out, "%s\t%s\t%s\t%dms\t%s\n", item.StartedAt, item.Slot, item.Result, item.DurationMS, item.Details)
 	}
 	return out.Flush()
 }

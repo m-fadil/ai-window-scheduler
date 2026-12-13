@@ -1,0 +1,11 @@
+services:
+  scheduler:
+    build: .
+    image: ${AWSCHED_IMAGE:-ai-window-scheduler:local}
+    pull_policy: never
+    restart: unless-stopped
+    volumes:
+      - scheduler-data:/data
+
+volumes:
+  scheduler-data:

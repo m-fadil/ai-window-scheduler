@@ -53,6 +53,12 @@ func (a codexAuth) expiresSoon(now time.Time) bool {
 	return !a.SavedAt.Add(time.Duration(a.ExpiresIn) * time.Second).After(now.Add(time.Minute))
 }
 
+// Other providers also issue sk- keys. Never send those to OpenAI.
+func validOpenAIToken(token string) bool {
+	return !strings.HasPrefix(token, "sk-ant-") && !strings.HasPrefix(token, "sk-or-") &&
+		!strings.HasPrefix(token, "sk-kimi-") && validHeaderCredential(token)
+}
+
 func parseCodexAuth(raw json.RawMessage) (codexAuth, error) {
 	var a codexAuth
 	if json.Unmarshal(raw, &a) != nil {
@@ -62,7 +68,7 @@ func parseCodexAuth(raw json.RawMessage) (codexAuth, error) {
 		return a, errCodexReimport
 	}
 	if a.AuthMode == "chatgpt" || (a.AuthMode == "" && a.Codex.AccessToken != "") {
-		if a.Codex.AccessToken == "" || a.Codex.RefreshToken == "" || a.Codex.AccountID == "" {
+		if !validOpenAIToken(a.Codex.AccessToken) || a.Codex.RefreshToken == "" || !validHeaderCredential(a.Codex.AccountID) {
 			return a, errors.New("Codex auth.json needs tokens.access_token, tokens.refresh_token and tokens.account_id")
 		}
 		a.APIKey = ""
@@ -72,15 +78,17 @@ func parseCodexAuth(raw json.RawMessage) (codexAuth, error) {
 		a.APIKey = a.OpenAIKey
 	}
 	if a.APIKey != "" {
-		if !strings.HasPrefix(a.APIKey, "sk-") {
+		if !strings.HasPrefix(a.APIKey, "sk-") || !validOpenAIToken(a.APIKey) {
 			return a, errors.New("invalid OpenAI API key")
 		}
 		return a, nil
 	}
-	if !strings.HasPrefix(a.ClientID, "oaiapp_") || a.AccessToken == "" || a.RefreshToken == "" ||
+	if !strings.HasPrefix(a.ClientID, "oaiapp_") || !validOpenAIToken(a.AccessToken) || a.RefreshToken == "" ||
 		a.SavedAt.IsZero() || a.ExpiresIn <= 0 || a.ExpiresIn > 365*24*60*60 || !slices.Contains(a.Scopes, chatGPTScope) {
 		return a, errors.New("OpenAI needs a Codex auth.json, API key or Sign in with ChatGPT plan-use grant")
 	}
+	// Only the validated top-level grant can supply headers for this mode.
+	a.Codex = codexTokens{}
 	return a, nil
 }
 
@@ -89,7 +97,7 @@ func runCodex(ctx context.Context, client *http.Client, dir, id string, raw json
 	if err != nil {
 		return "", "", err
 	}
-	if a.APIKey == "" && a.expiresSoon(time.Now()) {
+	if !p.NoRefresh && a.APIKey == "" && a.expiresSoon(time.Now()) {
 		refreshRejected := false
 		if err := updateCredential(ctx, dir, id, codexSpec.Name, func(latest json.RawMessage) ([]byte, error) {
 			var err error
@@ -182,7 +190,7 @@ func refreshCodex(ctx context.Context, client *http.Client, raw map[string]json.
 		IDToken      string `json:"id_token"`
 	}
 	data, err := readBounded(body, maxRefreshResponse)
-	if err != nil || json.Unmarshal(data, &result) != nil || result.AccessToken == "" {
+	if err != nil || json.Unmarshal(data, &result) != nil || !validOpenAIToken(result.AccessToken) {
 		return tokens, errors.New("invalid Codex token refresh response")
 	}
 	tokens.AccessToken = result.AccessToken
@@ -216,7 +224,7 @@ func refreshChatGPT(ctx context.Context, client *http.Client, raw map[string]jso
 		Scope        string `json:"scope"`
 	}
 	data, err := readBounded(body, maxRefreshResponse)
-	if err != nil || json.Unmarshal(data, &result) != nil || result.AccessToken == "" || result.ExpiresIn <= 0 || result.ExpiresIn > 365*24*60*60 {
+	if err != nil || json.Unmarshal(data, &result) != nil || !validOpenAIToken(result.AccessToken) || result.ExpiresIn <= 0 || result.ExpiresIn > 365*24*60*60 {
 		return a, errors.New("invalid ChatGPT token refresh response")
 	}
 	a.AccessToken, a.ExpiresIn, a.SavedAt = result.AccessToken, result.ExpiresIn, time.Now().UTC()
@@ -277,6 +285,9 @@ func runOpenAI(ctx context.Context, client *http.Client, token, accountID string
 		endpoint = "https://chatgpt.com/backend-api/codex/responses"
 		headers["ChatGPT-Account-ID"] = accountID
 		payload["instructions"] = "Respond to the user's request. No tools are provided."
+	} else {
+		// The private Codex backend rejects max_output_tokens.
+		payload["max_output_tokens"] = reasoningOutputLimit
 	}
 	data, _ := json.Marshal(payload)
 	body, err := post(ctx, client, endpoint, "application/json", bytes.NewReader(data), headers)

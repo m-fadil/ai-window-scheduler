@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"awsched/internal/engine"
 	"awsched/internal/provider"
 	"awsched/internal/store"
 )
@@ -48,11 +49,14 @@ func (c cli) accountAdd(args []string) error {
 		return err
 	}
 	digest := creds.Digest()
-	err = c.withAccount(id, func(st *store.Store, files *provider.LockedAccountCredentials) error {
+	err = c.withAccount(id, false, func(st *store.Store, files *provider.LockedAccountCredentials) error {
 		if spec.Name == "codex" && !edits.hasEffort {
 			settings, err := st.LoadSettings(defaults())
 			if err != nil {
 				return err
+			}
+			if !engine.ValidCodexEffort(settings.Effort) {
+				return errors.New("invalid default effort; set --effort explicitly or correct the scheduler settings")
 			}
 			a.Effort = settings.Effort
 		}
@@ -115,7 +119,7 @@ func (c cli) accountReplace(args []string) error {
 	if err != nil {
 		return err
 	}
-	err = c.withAccount(id, func(st *store.Store, files *provider.LockedAccountCredentials) error {
+	err = c.withAccount(id, false, func(st *store.Store, files *provider.LockedAccountCredentials) error {
 		current, err := registeredAccount(st, id)
 		if err != nil {
 			return err
@@ -150,7 +154,7 @@ func (c cli) accountEnable(args []string, enabled bool) error {
 	if f.NArg() != 0 {
 		return usageError("expected exactly one account ID")
 	}
-	err = c.withAccount(id, func(st *store.Store, files *provider.LockedAccountCredentials) error {
+	err = c.withAccount(id, false, func(st *store.Store, files *provider.LockedAccountCredentials) error {
 		a, err := registeredAccount(st, id)
 		if err != nil {
 			return err
@@ -192,7 +196,7 @@ func (c cli) accountSet(args []string) error {
 	if f.NFlag() == 0 {
 		return usageError("specify --model, --effort or --prompt")
 	}
-	err = c.withAccount(id, func(st *store.Store, _ *provider.LockedAccountCredentials) error {
+	err = c.withAccount(id, false, func(st *store.Store, _ *provider.LockedAccountCredentials) error {
 		a, err := registeredAccount(st, id)
 		if err != nil {
 			return err
@@ -251,7 +255,7 @@ func (o *accountEdits) apply(f *flag.FlagSet, a *store.Account) error {
 		if a.Provider != "codex" {
 			return usageError("--effort is only supported for Codex")
 		}
-		if !validCodexEffort(o.effort) {
+		if !engine.ValidCodexEffort(o.effort) {
 			return usageError("--effort must be off, none, minimal, low, medium, high or xhigh")
 		}
 		a.Effort = o.effort
@@ -265,13 +269,40 @@ func (o *accountEdits) apply(f *flag.FlagSet, a *store.Account) error {
 	return nil
 }
 
-func validCodexEffort(effort string) bool {
-	switch effort {
-	case "off", "none", "minimal", "low", "medium", "high", "xhigh":
-		return true
-	default:
-		return false
+func (c cli) accountDelete(args []string) error {
+	id, err := accountID(args)
+	if err != nil {
+		return err
 	}
+	f := c.flags("account delete")
+	yes := f.Bool("yes", false, "confirm permanent deletion")
+	if err := parseFlags(f, args[1:]); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || !*yes {
+		return usageError("stop the scheduler and specify --yes to permanently delete this account, credentials and history")
+	}
+	err = c.withAccount(id, true, func(st *store.Store, files *provider.LockedAccountCredentials) error {
+		a, err := st.GetAccount(id)
+		if err != nil {
+			return err
+		}
+		// Fail closed if removal stops between the file and SQLite commits.
+		if a.Enabled {
+			if err := st.SetAccountEnabled(id, false, time.Now); err != nil {
+				return err
+			}
+		}
+		if err := files.Remove(a.Provider); err != nil {
+			return err
+		}
+		return st.DeleteAccount(id)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(c.out, "Deleted account %s, credentials and history.\n", id)
+	return err
 }
 
 func accountID(args []string) (string, error) {
@@ -294,15 +325,17 @@ func (c cli) readAccountCredentials(path, name string) (provider.OperationalCred
 	return provider.ReadOperationalCredentials(name, input)
 }
 
-func (c cli) withAccount(id string, fn func(*store.Store, *provider.LockedAccountCredentials) error) error {
-	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
+func (c cli) withAccount(id string, exclusive bool, fn func(*store.Store, *provider.LockedAccountCredentials) error) error {
+	volume, err := c.lockForWrite(exclusive)
+	if err != nil {
 		return err
 	}
+	defer volume.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	// Acquire the account lock before opening SQLite so even first-run schema
 	// creation is serialized for concurrent operations on the same account.
-	err := provider.WithAccountCredentials(ctx, c.dataDir, id, func(files *provider.LockedAccountCredentials) error {
+	err = provider.WithAccountCredentials(ctx, c.dataDir, id, func(files *provider.LockedAccountCredentials) error {
 		st, err := c.openWrite()
 		if err != nil {
 			return err
@@ -325,11 +358,11 @@ func registeredAccount(st *store.Store, id string) (store.Account, error) {
 		return a, errors.New("not registered; use awsched account add")
 	}
 	if err != nil {
-		return a, err
+		return a, errors.New("cannot read account; run awsched doctor")
 	}
 	pending, err := st.AccountPending(id)
 	if err != nil {
-		return a, err
+		return a, errors.New("cannot read onboarding state; run awsched doctor")
 	}
 	if pending {
 		return a, errors.New("pending; retry the original awsched account add command or use --restart-pending with new credentials")

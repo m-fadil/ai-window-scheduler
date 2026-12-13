@@ -1,16 +1,14 @@
-// Package engine drives scheduled and manual requests for every account.
-//
-// Semantics carried over from the single-account scheduler: a slot is claimed
-// (and committed durably) before the CLI starts, so a slot is attempted at
-// most once; slots older than the catch-up window are recorded as missed, never
-// replayed; there is no retry loop.
+// Package engine durably claims each scheduled slot before inference.
+// Failed, interrupted and missed slots are never replayed.
 package engine
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -36,6 +34,15 @@ type Config struct {
 	Label string // identity of the schedule; a change restarts slot tracking
 }
 
+func ValidCodexEffort(effort string) bool {
+	switch effort {
+	case "off", "none", "minimal", "low", "medium", "high", "xhigh":
+		return true
+	default:
+		return false
+	}
+}
+
 // BuildConfig validates settings.
 func BuildConfig(s store.Settings) (Config, error) {
 	c := Config{Settings: s}
@@ -55,8 +62,10 @@ func BuildConfig(s store.Settings) (Config, error) {
 		return c, fmt.Errorf("concurrency must be at least 1")
 	case s.Jitter < 0:
 		return c, fmt.Errorf("jitter must be nonnegative")
-	case strings.TrimSpace(s.Prompt) == "" || strings.TrimSpace(s.Effort) == "":
-		return c, fmt.Errorf("default prompt and effort are required")
+	case strings.TrimSpace(s.Prompt) == "":
+		return c, fmt.Errorf("default prompt is required")
+	case !ValidCodexEffort(s.Effort):
+		return c, fmt.Errorf("effort must be off, none, minimal, low, medium, high or xhigh")
 	}
 	c.Label = schedule.Label(c.Clock) + "|" + c.Loc.String()
 	return c, nil
@@ -66,7 +75,7 @@ type Engine struct {
 	Store        *store.Store
 	DataDir      string
 	Now          func() time.Time
-	Logf         func(format string, args ...any)
+	Logger       *slog.Logger
 	HTTP         *http.Client
 	ProviderHTTP *http.Client
 
@@ -74,15 +83,17 @@ type Engine struct {
 	locks sync.Map // account id -> *sync.Mutex
 	wake  chan struct{}
 
-	semMu   sync.Mutex
-	sem     chan struct{}
-	semSize int
+	LogReplies bool
+	startOnce  sync.Once
+	started    time.Time
 }
 
 func New(st *store.Store, dataDir string, cfg Config) *Engine {
+	webhook := provider.NewHTTPClient()
+	webhook.Timeout = 10 * time.Second
 	e := &Engine{
 		Store: st, DataDir: dataDir, Now: time.Now,
-		Logf: func(string, ...any) {}, HTTP: &http.Client{Timeout: 10 * time.Second},
+		Logger: slog.New(slog.DiscardHandler), HTTP: webhook,
 		ProviderHTTP: provider.NewHTTPClient(), wake: make(chan struct{}, 1),
 	}
 	e.cfg.Store(&cfg)
@@ -134,20 +145,17 @@ func expectedSlot(now time.Time, st store.State, c Config) time.Time {
 }
 
 // Step runs the scheduling decision for one account. Exit codes: 0 ok or
-// nothing due, 1 failed, 75 skipped (busy or slot already claimed).
-func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
+// nothing due, 1 failed, 75 skipped (busy).
+func (e *Engine) Step(ctx context.Context, id string) int {
 	mu := e.mutex(id)
 	if !mu.TryLock() {
-		if manual {
-			e.Logf("%s: request skipped: another request holds the account lock", id)
-		}
 		return 75
 	}
 	defer mu.Unlock()
 
 	acct, err := e.Store.GetAccount(id)
 	if err != nil {
-		e.Logf("%s: %v", id, err)
+		e.Logger.Error("cannot read account state", "account", id, "error", err)
 		return 1
 	}
 	if !acct.Enabled {
@@ -155,154 +163,145 @@ func (e *Engine) Step(ctx context.Context, id string, manual bool) int {
 	}
 	spec, ok := provider.Get(acct.Provider)
 	if !ok {
-		e.Logf("%s: unknown provider %q", id, acct.Provider)
+		e.Logger.Error("unknown provider", "account", id, "provider", acct.Provider)
 		return 1
 	}
 	st, err := e.Store.GetState(id)
 	if err != nil {
-		e.Logf("%s: %v", id, err)
+		e.Logger.Error("cannot read account state", "account", id, "error", err)
 		return 1
+	}
+	// Normally recovered at startup. A failed commit can also leave a claim
+	// behind during this process's lifetime.
+	if st.Running() {
+		if err := e.Store.InterruptRequest(st); err != nil {
+			e.Logger.Error("cannot recover interrupted request", "account", id, "error", err)
+			return 1
+		}
+		st, err = e.Store.GetState(id)
+		if err != nil {
+			e.Logger.Error("cannot read recovered state", "account", id, "error", err)
+			return 1
+		}
 	}
 	c := e.Config()
 	now := e.Now().In(c.Loc)
+	e.startOnce.Do(func() { e.started = now })
 	catchUp := time.Duration(c.CatchUp) * time.Second
 	previousTrackingSince := st.TrackingSince
-	dirty := false
-
-	if st.Schedule != c.Label {
+	dirty := st.Schedule != c.Label
+	if dirty {
 		st.Schedule = c.Label
-		if since := now.Add(-catchUp); since.After(parseTime(st.TrackingSince)) {
-			st.TrackingSince = iso(since)
+		since := now.Add(-catchUp)
+		if catchUp == 0 {
+			since = e.started
 		}
-		dirty = true
-	}
-	if st.Running() {
-		msg := "Previous request interrupted; claimed slot will not be retried"
-		if st.RunningSlot != "" {
-			f := false
-			st.SlotOK, st.SlotError = &f, msg
+		if since.After(parseTime(st.TrackingSince)) {
+			st.TrackingSince = since.Format(time.RFC3339Nano)
 		}
-		f := false
-		st.RunningStarted, st.RunningSlot, st.LastOK, st.LastError = "", "", &f, msg
-		dirty = true
-	}
-	problem := provider.CredentialProblem(e.DataDir, id, spec)
-	authChanged := st.AuthError != problem
-	if authChanged {
-		st.AuthError = problem
-		dirty = true
 	}
 
 	slot := expectedSlot(now, st, c)
-	lastSlot := parseTime(st.LastSlot)
-	pending := !slot.IsZero() && (lastSlot.IsZero() || slot.After(lastSlot))
-	inGrace := !slot.IsZero() && now.Sub(slot) <= catchUp
-	var missed string
-	if pending && !inGrace {
-		missed = fmt.Sprintf("Missed scheduled slot %s; outside catch-up window", iso(slot))
-		f := false
-		st.LastSlot, st.SlotOK, st.SlotError = iso(slot), &f, missed
-		pending, dirty = false, true
+	pending := !slot.IsZero() && slot.After(parseTime(st.LastSlot))
+	deadline := slot.Add(catchUp)
+	// Zero disables restart catch-up. A live daemon still has one polling
+	// interval to wake, dispatch and acquire the writer lock for a new slot.
+	if catchUp == 0 && !slot.Before(e.started) {
+		deadline = slot.Add(tickInterval)
+	}
+	if pending && now.After(deadline) {
+		return e.miss(&st, previousTrackingSince, slot)
+	}
+	// Local diagnostics check credentials independently. An idle tick
+	// should not open, parse or retain every account's secret.
+	if pending {
+		problem := provider.CredentialProblem(e.DataDir, id, spec)
+		if problem != st.AuthError {
+			st.AuthError = problem
+			dirty = true
+			if problem == "" {
+				e.Logger.Info("credentials available", "account", id)
+			} else {
+				e.Logger.Warn("credentials unavailable", "account", id, "error", problem)
+			}
+		}
 	}
 	if dirty {
 		if saved, code := e.saveScheduleStep(&st, previousTrackingSince); !saved {
 			return code
 		}
-		previousTrackingSince = st.TrackingSince
 	}
-	if authChanged {
-		if problem == "" {
-			e.Logf("%s: credentials available", id)
-		} else {
-			e.Logf("%s: %s", id, problem)
-		}
-	}
-	if missed != "" {
-		e.Logf("%s: %s", id, missed)
-		e.notify(id, "missed", missed)
-	}
-	if problem != "" {
-		return 1
-	}
-	if manual && inGrace && !pending {
-		e.Logf("%s: request skipped: this scheduled slot was already claimed", id)
-		return 75
-	}
-	if !manual && !pending {
+	if !pending {
 		return 0
 	}
-	if ctx.Err() != nil {
+	if st.AuthError != "" || ctx.Err() != nil {
 		return 1
 	}
 
-	// Stagger scheduled starts so accounts do not hit a provider in the same
-	// instant; bounded so the slot stays inside the catch-up window.
-	if pending && !manual {
-		if wait := e.jitter(c); wait > 0 {
+	if c.Jitter > 0 && catchUp > 0 {
+		remaining := deadline.Sub(e.Now())
+		if wait := jitter(c, remaining); wait > 0 {
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
 				return 1
 			}
-			now = e.Now().In(c.Loc)
 		}
 	}
-
-	claimed := ""
-	if pending {
-		claimed = iso(slot)
-		st.LastSlot, st.SlotOK, st.SlotError = claimed, nil, ""
+	started, err := e.Store.ClaimSlot(st, slot, deadline, e.Now)
+	if errors.Is(err, store.ErrSlotExpired) {
+		return e.miss(&st, st.TrackingSince, slot)
 	}
-	// Persist the claim before attempting inference: at-most-once, not exactly-once.
-	st.RunningStarted, st.RunningSlot = iso(now), claimed
-	if saved, code := e.saveScheduleStep(&st, previousTrackingSince); !saved {
-		return code
+	if err != nil {
+		e.Logger.Error("cannot claim slot", "account", id, "error", err)
+		return 1
+	}
+	if started.IsZero() {
+		return 0
 	}
 
-	e.Logf("%s: sending one ephemeral request", id)
+	logger := e.Logger.With("account", id, "slot", iso(slot))
+	logger.Info("sending request")
 	start := time.Now()
 	reply, tokens, err := e.execute(ctx, acct, spec, c)
 	duration := time.Since(start)
-	ok = err == nil
-	var runError string
-	if !ok {
-		runError = err.Error()
-		e.Logf("%s: request FAILED %s; duration=%.0fs; no retry", id, runError, duration.Seconds())
+	run := store.Run{AccountID: id, Slot: iso(slot), StartedAt: started.Format(time.RFC3339Nano),
+		DurationMS: duration.Milliseconds(), OK: err == nil, Tokens: tokens}
+	if err != nil {
+		run.Error = err.Error()
+		logger.Error("request failed; no retry", "error", run.Error, "duration_ms", run.DurationMS)
 	} else {
-		e.Logf("%s: request OK duration=%.0fs tokens=%s reply=%q", id, duration.Seconds(), orQ(tokens), truncate(reply, 1000))
-	}
-
-	done := e.Now().In(c.Loc)
-	st.LastRunAt, st.LastOK, st.LastError = iso(done), &ok, runError
-	if claimed != "" {
-		st.SlotOK, st.SlotError = &ok, runError
-		if ok {
-			st.LastSuccessSlot = claimed
+		if e.LogReplies {
+			logger = logger.With("reply", truncate(reply, 1000))
 		}
+		logger.Info("request completed", "duration_ms", run.DurationMS, "tokens", tokens)
 	}
-	if err := e.Store.SaveRequestResult(&st); err != nil {
-		e.Logf("%s: cannot save request result: %v", id, err)
+	if err := e.Store.FinishRequest(run, iso(e.Now().In(c.Loc))); err != nil {
+		e.Logger.Error("cannot commit request outcome", "account", id, "error", err)
+		e.notify(id, "failed", "Cannot save request outcome; claimed slot will not be retried")
+		return 1
 	}
-	if err := e.Store.AddRun(store.Run{
-		AccountID: id, Slot: claimed, Manual: manual, StartedAt: iso(now), DurationMS: duration.Milliseconds(),
-		OK: ok, Error: runError, Tokens: tokens, Reply: truncate(reply, 1000),
-	}); err != nil {
-		e.Logf("%s: cannot record run: %v", id, err)
-	}
-	if !ok && claimed != "" {
-		e.notify(id, "failed", runError)
-	}
-	if !ok {
+	if !run.OK {
+		e.notify(id, "failed", run.Error)
 		return 1
 	}
 	return 0
 }
 
-func (e *Engine) jitter(c Config) time.Duration {
-	limit := time.Duration(c.Jitter) * time.Second
-	if cap := time.Duration(c.CatchUp) * time.Second / 2; limit > cap {
-		limit = cap
+func (e *Engine) miss(st *store.State, trackingSince string, slot time.Time) int {
+	missed := fmt.Sprintf("Missed scheduled slot %s; outside catch-up window", iso(slot))
+	failed := false
+	st.LastSlot, st.SlotOK, st.SlotError = iso(slot), &failed, missed
+	if saved, code := e.saveScheduleStep(st, trackingSince); !saved {
+		return code
 	}
+	e.Logger.Warn("scheduled slot missed", "account", st.AccountID, "slot", iso(slot))
+	e.notify(st.AccountID, "missed", missed)
+	return 0
+}
+
+func jitter(c Config, remaining time.Duration) time.Duration {
+	limit := min(time.Duration(c.Jitter)*time.Second, time.Duration(c.CatchUp)*time.Second/2, remaining/2)
 	if limit <= 0 {
 		return 0
 	}
@@ -312,7 +311,7 @@ func (e *Engine) jitter(c Config) time.Duration {
 func (e *Engine) saveScheduleStep(st *store.State, trackingSince string) (bool, int) {
 	saved, err := e.Store.SaveScheduleStep(st, trackingSince)
 	if err != nil {
-		e.Logf("%s: cannot save state: %v", st.AccountID, err)
+		e.Logger.Error("cannot save state", "account", st.AccountID, "error", err)
 		return false, 1
 	}
 	return saved, 0
@@ -330,15 +329,11 @@ func (e *Engine) execute(ctx context.Context, a store.Account, spec *provider.Sp
 }
 
 func truncate(s string, n int) string {
-	if r := []rune(s); len(r) > n {
-		return string(r[:n])
-	}
-	return s
-}
-
-func orQ(s string) string {
-	if s == "" {
-		return "?"
+	for i := range s {
+		if n == 0 {
+			return s[:i]
+		}
+		n--
 	}
 	return s
 }
@@ -354,68 +349,70 @@ func (e *Engine) notify(id, kind, message string) {
 	go func() {
 		resp, err := e.HTTP.Post(url, "application/json", bytes.NewReader(body))
 		if err != nil {
-			e.Logf("webhook: delivery failed")
+			e.Logger.Error("webhook delivery failed", "account", id)
 			return
 		}
 		resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			e.Logf("webhook: returned HTTP %d", resp.StatusCode)
+			e.Logger.Error("webhook returned non-success status", "account", id, "http_status", resp.StatusCode)
 		}
 	}()
 }
 
-// Run loops until ctx ends: every tick it steps all enabled accounts, bounded
-// by the configured concurrency.
+// Run keeps a FIFO of account IDs, not a goroutine for every account on
+// every tick. An ID can appear at most once, queued or in flight.
 func (e *Engine) Run(ctx context.Context) {
+	e.startOnce.Do(func() { e.started = e.Now() })
 	var inflight sync.WaitGroup
 	defer inflight.Wait()
+	done := make(chan string)
+	active := make(map[string]bool)
+	var queue []string
+	running := 0
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for ctx.Err() == nil {
-		e.tick(ctx, &inflight)
+		for running < e.Config().Concurrency && len(queue) != 0 && ctx.Err() == nil {
+			id := queue[0]
+			queue = queue[1:]
+			running++
+			inflight.Add(1)
+			go func() {
+				defer inflight.Done()
+				e.Step(ctx, id)
+				select {
+				case done <- id:
+				case <-ctx.Done():
+				}
+			}()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-done:
+			running--
+			delete(active, id)
+			continue
+		case <-timer.C:
+		case <-e.wake:
+		}
+		accounts, err := e.Store.ListAccounts()
+		if err != nil {
+			e.Logger.Error("cannot list accounts", "error", err)
+		} else {
+			for _, a := range accounts {
+				if a.Enabled && !active[a.ID] {
+					active[a.ID] = true
+					queue = append(queue, a.ID)
+				}
+			}
+		}
 		c := e.Config()
 		now := e.Now()
 		wait := tickInterval
-		if next := schedule.Next(now, c.Loc, c.Clock); !next.IsZero() && next.Sub(now) < wait {
-			wait = max(next.Sub(now), 0)
+		if next := schedule.Next(now, c.Loc, c.Clock); !next.IsZero() {
+			wait = min(wait, max(next.Sub(now), 0))
 		}
-		select {
-		case <-time.After(wait):
-		case <-e.wake:
-		case <-ctx.Done():
-		}
+		timer.Reset(wait)
 	}
-}
-
-func (e *Engine) tick(ctx context.Context, inflight *sync.WaitGroup) {
-	accounts, err := e.Store.ListAccounts()
-	if err != nil {
-		e.Logf("tick: %v", err)
-		return
-	}
-	sem := e.semaphore()
-	for _, a := range accounts {
-		if !a.Enabled {
-			continue
-		}
-		inflight.Add(1)
-		go func(id string) {
-			defer inflight.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			e.Step(ctx, id, false)
-		}(a.ID)
-	}
-}
-
-// semaphore returns the shared slot pool, resized when concurrency changes.
-func (e *Engine) semaphore() chan struct{} {
-	e.semMu.Lock()
-	defer e.semMu.Unlock()
-	if n := e.Config().Concurrency; e.sem == nil || n != e.semSize {
-		e.sem, e.semSize = make(chan struct{}, n), n
-	}
-	return e.sem
 }

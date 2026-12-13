@@ -3,8 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -89,9 +89,9 @@ func (h *harness) login(id string) {
 	}
 }
 
-func (h *harness) step(id, when string, manual bool) int {
+func (h *harness) step(id, when string) int {
 	h.now = at(when)
-	return h.e.Step(context.Background(), id, manual)
+	return h.e.Step(context.Background(), id)
 }
 
 func (h *harness) state(id string) store.State {
@@ -112,14 +112,14 @@ func (h *harness) problem(id, when string) string {
 func TestRestartInsideGraceRunsOnceAndKeepsClaim(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	if code := h.step("a", "13:00:01", false); code != 0 || h.calls.Load() != 1 {
+	if code := h.step("a", "13:00:01"); code != 0 || h.calls.Load() != 1 {
 		t.Fatalf("first step code=%d calls=%d", code, h.calls.Load())
 	}
 	// A fresh engine over the same database models a restart.
 	e2 := New(h.st, h.e.DataDir, h.e.Config())
 	e2.Now = func() time.Time { return at("13:00:20") }
 	e2.ProviderHTTP = h.e.ProviderHTTP
-	if code := e2.Step(context.Background(), "a", false); code != 0 || h.calls.Load() != 1 {
+	if code := e2.Step(context.Background(), "a"); code != 0 || h.calls.Load() != 1 {
 		t.Fatalf("restart replayed the slot: code=%d calls=%d", code, h.calls.Load())
 	}
 	if got := h.state("a").LastSuccessSlot; got != at("13:00:00").Format(time.RFC3339) {
@@ -130,7 +130,7 @@ func TestRestartInsideGraceRunsOnceAndKeepsClaim(t *testing.T) {
 func TestFreshStartOutsideGraceWaitsForNextSlot(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "14:00:00", false)
+	h.step("a", "14:00:00")
 	if h.calls.Load() != 0 {
 		t.Fatal("request sent outside the catch-up window")
 	}
@@ -139,24 +139,20 @@ func TestFreshStartOutsideGraceWaitsForNextSlot(t *testing.T) {
 	}
 }
 
-func TestLateRestartRecordsMissAndManualDoesNotHideIt(t *testing.T) {
+func TestLateRestartRecordsMissAndKeepsItUntilNextSlot(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "07:58:00", false) // starts tracking just before 07:59
-	h.step("a", "13:01:01", false) // 13:00 slot is 61s old
+	h.step("a", "07:58:00") // starts tracking just before 07:59
+	h.step("a", "13:01:01") // 13:00 slot is 61s old
 	if st := h.state("a"); st.SlotOK == nil || *st.SlotOK {
 		t.Fatalf("miss not recorded: %+v", st)
 	}
 	if h.calls.Load() != 0 {
 		t.Fatalf("a missed slot must not be replayed, calls=%d", h.calls.Load())
 	}
-	before := h.calls.Load()
-	h.step("a", "13:01:30", true) // manual outside grace is an extra request
-	if h.calls.Load() != before+1 {
-		t.Fatal("manual run should send")
-	}
-	if p := h.problem("a", "13:05:00"); !strings.Contains(p, "Missed scheduled slot") {
-		t.Fatalf("manual success hid the miss: %q", p)
+	h.step("a", "13:01:30")
+	if p := h.problem("a", "13:05:00"); !strings.Contains(p, "Missed scheduled slot") || h.calls.Load() != 0 {
+		t.Fatalf("later tick hid or replayed the miss: %q", p)
 	}
 }
 
@@ -164,10 +160,10 @@ func TestFailedSlotIsNotRetriedAndNextSuccessHeals(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
 	h.status, h.body = 503, `{"error":"upstream private data"}`
-	if code := h.step("a", "07:59:01", false); code != 1 {
+	if code := h.step("a", "07:59:01"); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
-	h.step("a", "07:59:10", false)
+	h.step("a", "07:59:10")
 	if h.calls.Load() != 1 {
 		t.Fatalf("failed slot was retried: %d calls", h.calls.Load())
 	}
@@ -175,7 +171,7 @@ func TestFailedSlotIsNotRetriedAndNextSuccessHeals(t *testing.T) {
 		t.Fatalf("problem=%q", p)
 	}
 	h.status, h.body = 200, okEvents
-	h.step("a", "13:00:02", false)
+	h.step("a", "13:00:02")
 	if p := h.problem("a", "13:00:30"); p != "" {
 		t.Fatalf("next success did not heal: %q", p)
 	}
@@ -188,14 +184,14 @@ func TestFailedSlotIsNotRetriedAndNextSuccessHeals(t *testing.T) {
 func TestInterruptedClaimIsNotReplayed(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "07:58:00", false)
+	h.step("a", "07:58:00")
 	st := h.state("a")
 	st.LastSlot = at("07:59:00").Format(time.RFC3339)
 	st.RunningStarted, st.RunningSlot = at("07:59:01").Format(time.RFC3339), st.LastSlot
 	if err := h.st.SaveState(st); err != nil {
 		t.Fatal(err)
 	}
-	h.step("a", "07:59:20", false)
+	h.step("a", "07:59:20")
 	if h.calls.Load() != 0 {
 		t.Fatal("interrupted claim was replayed")
 	}
@@ -204,33 +200,47 @@ func TestInterruptedClaimIsNotReplayed(t *testing.T) {
 	}
 }
 
-func TestManualClaimsDueSlotAndSchedulerDoesNotDuplicate(t *testing.T) {
-	h := newHarness(t)
-	h.account("a", true)
-	h.step("a", "07:58:00", false)
-	if code := h.step("a", "07:59:10", true); code != 0 {
-		t.Fatalf("manual code=%d", code)
-	}
-	h.step("a", "07:59:20", false)
-	if code := h.step("a", "07:59:30", true); code != 75 {
-		t.Fatalf("second manual in grace should be refused, got %d", code)
-	}
-	if h.calls.Load() != 1 {
-		t.Fatalf("calls=%d", h.calls.Load())
+func TestZeroCatchUpDistinguishesLiveWakeFromRestart(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		h := newHarness(t)
+		h.account("a", true)
+		cfg := h.e.Config()
+		cfg.CatchUp = 0
+		start := func() {
+			next := New(h.st, h.e.DataDir, cfg)
+			next.Now, next.ProviderHTTP = h.e.Now, h.e.ProviderHTTP
+			h.e = next
+		}
+		start()
+		h.step("a", "07:58:00")
+		if restart {
+			start()
+		}
+		h.now = at("07:59:00").Add(3 * time.Millisecond)
+		h.e.Step(t.Context(), "a")
+		h.e.Step(t.Context(), "a")
+		st := h.state("a")
+		if restart {
+			if h.calls.Load() != 0 || !strings.Contains(st.SlotError, "Missed") {
+				t.Fatalf("restart caught up a disabled window: %+v", st)
+			}
+		} else if h.calls.Load() != 1 || st.LastSuccessSlot != iso(at("07:59:00")) {
+			t.Fatalf("live wake did not run once: %+v", st)
+		}
 	}
 }
 
 func TestMissingAuthWaitsAndLoginWithinGraceRecovers(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", false)
-	if code := h.step("a", "07:59:05", false); code != 1 || h.calls.Load() != 0 {
+	if code := h.step("a", "07:59:05"); code != 1 || h.calls.Load() != 0 {
 		t.Fatalf("code=%d calls=%d", code, h.calls.Load())
 	}
 	if !strings.Contains(h.problem("a", "07:59:06"), "credentials missing") {
 		t.Fatal("auth problem not reported")
 	}
 	h.login("a")
-	h.step("a", "07:59:30", false)
+	h.step("a", "07:59:30")
 	if h.calls.Load() != 1 {
 		t.Fatal("slot should run once credentials appear inside the grace window")
 	}
@@ -239,9 +249,9 @@ func TestMissingAuthWaitsAndLoginWithinGraceRecovers(t *testing.T) {
 func TestClockRollbackDoesNotReplayOlderSlot(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "13:00:01", false)
-	h.step("a", "07:59:30", false) // clock moved back a day-part
-	h.step("a", "13:00:10", false)
+	h.step("a", "13:00:01")
+	h.step("a", "07:59:30") // clock moved back a day-part
+	h.step("a", "13:00:10")
 	if h.calls.Load() != 1 {
 		t.Fatalf("calls=%d", h.calls.Load())
 	}
@@ -251,7 +261,7 @@ func TestSuccessfulHTTPWithoutModelResultIsFailure(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
 	h.body = "data: {\"type\":\"response.created\"}\n\n"
-	if code := h.step("a", "07:59:01", false); code != 1 {
+	if code := h.step("a", "07:59:01"); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
 	if p := h.problem("a", "08:00:00"); !strings.Contains(p, "without a completed response") {
@@ -263,8 +273,8 @@ func TestAccountsAreIndependent(t *testing.T) {
 	h := newHarness(t)
 	h.account("good", true)
 	h.account("bad", false)
-	h.step("good", "07:59:01", false)
-	h.step("bad", "07:59:01", false)
+	h.step("good", "07:59:01")
+	h.step("bad", "07:59:01")
 	if h.problem("good", "07:59:30") != "" {
 		t.Fatal("healthy account affected by a sibling")
 	}
@@ -280,7 +290,7 @@ func TestAccountsAreIndependent(t *testing.T) {
 func TestHealthDetectsUnprocessedDueSlot(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "07:59:00", false)
+	h.step("a", "07:59:00")
 	if p := h.problem("a", "14:00:00"); !strings.Contains(p, "no successful completion") {
 		t.Fatalf("problem=%q", p)
 	}
@@ -289,13 +299,13 @@ func TestHealthDetectsUnprocessedDueSlot(t *testing.T) {
 func TestScheduleChangeRestartsTrackingButKeepsHistory(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "13:00:01", false)
+	h.step("a", "13:00:01")
 	s := h.e.Config().Settings
 	s.Times = "13:00,18:00"
 	if err := h.e.SetConfig(s); err != nil {
 		t.Fatal(err)
 	}
-	h.step("a", "13:00:30", false)
+	h.step("a", "13:00:30")
 	if h.calls.Load() != 1 {
 		t.Fatalf("slot replayed after schedule edit: %d", h.calls.Load())
 	}
@@ -304,7 +314,7 @@ func TestScheduleChangeRestartsTrackingButKeepsHistory(t *testing.T) {
 func TestRestartWithChangedTimezoneDoesNotReplayClaim(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "13:00:01", false)
+	h.step("a", "13:00:01")
 	old := h.state("a")
 	if h.calls.Load() != 1 || old.LastSlot == "" {
 		t.Fatal("first scheduler did not claim the slot")
@@ -318,7 +328,7 @@ func TestRestartWithChangedTimezoneDoesNotReplayClaim(t *testing.T) {
 	restarted := New(h.st, h.e.DataDir, cfg)
 	restarted.Now, restarted.ProviderHTTP = h.e.Now, h.e.ProviderHTTP
 	h.e = restarted
-	h.step("a", "13:00:30", false)
+	h.step("a", "13:00:30")
 	if h.calls.Load() != 1 || h.state("a").LastSlot != old.LastSlot {
 		t.Fatal("restart replayed the same absolute slot under a different timezone")
 	}
@@ -336,45 +346,39 @@ func TestDisabledAccountIsSkippedEvenWhenAlreadyQueued(t *testing.T) {
 	h.account("a", true)
 	h.setEnabled("a", false, at("12:59:00"))
 	// Step may still be queued from a tick that listed the account as enabled.
-	if code := h.step("a", "13:00:01", false); code != 0 || h.calls.Load() != 0 || h.state("a").LastSlot != "" {
+	if code := h.step("a", "13:00:01"); code != 0 || h.calls.Load() != 0 || h.state("a").LastSlot != "" {
 		t.Fatalf("disabled account was not skipped: exit=%d, calls=%d", code, h.calls.Load())
 	}
 }
 
 func TestDisableAfterEnabledReadSkipsDurableClaim(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		manual bool
-	}{{"scheduled", false}, {"manual", true}} {
-		t.Run(test.name, func(t *testing.T) {
-			h := newHarness(t)
-			h.account("a", true)
-			h.step("a", "07:58:00", false)
-			// Step has read both the account and state before sampling the clock.
-			h.e.Now = func() time.Time {
-				now := at("07:59:01")
-				h.setEnabled("a", false, now)
-				return now
-			}
-			if code := h.e.Step(t.Context(), "a", test.manual); code != 0 || h.calls.Load() != 0 {
-				t.Fatalf("disabled account dispatched: exit=%d, calls=%d", code, h.calls.Load())
-			}
-			if st := h.state("a"); st.LastSlot != "" || st.Running() {
-				t.Fatalf("disabled account claimed a request: %+v", st)
-			}
-		})
+	h := newHarness(t)
+	h.account("a", true)
+	h.step("a", "07:58:00")
+	// Step has read both the account and state before sampling the clock.
+	h.e.Now = func() time.Time {
+		now := at("07:59:01")
+		h.setEnabled("a", false, now)
+		h.e.Now = func() time.Time { return now }
+		return now
+	}
+	if code := h.e.Step(t.Context(), "a"); code != 0 || h.calls.Load() != 0 {
+		t.Fatalf("disabled account dispatched: exit=%d, calls=%d", code, h.calls.Load())
+	}
+	if st := h.state("a"); st.LastSlot != "" || st.Running() {
+		t.Fatalf("disabled account claimed a request: %+v", st)
 	}
 }
 
 func TestResumingAccountSkipsPausedSlotAndKeepsHistory(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "07:59:01", false)
+	h.step("a", "07:59:01")
 	before := h.state("a")
 	h.setEnabled("a", false, at("08:00:00"))
 	h.setEnabled("a", true, at("13:00:30"))
-	h.step("a", "13:00:30", false) // Within grace, but the account was paused at 13:00.
-	h.step("a", "13:10:00", false)
+	h.step("a", "13:00:30") // Within grace, but the account was paused at 13:00.
+	h.step("a", "13:10:00")
 	if st := h.state("a"); h.calls.Load() != 1 || st.LastSlot != before.LastSlot || st.LastSuccessSlot != before.LastSuccessSlot {
 		t.Fatalf("resuming processed the paused slot: calls=%d, state=%+v", h.calls.Load(), st)
 	}
@@ -382,7 +386,7 @@ func TestResumingAccountSkipsPausedSlotAndKeepsHistory(t *testing.T) {
 		t.Fatalf("paused slot reported as unhealthy: %q", p)
 	}
 	h.now = at("07:59:01").AddDate(0, 0, 1)
-	if code := h.e.Step(t.Context(), "a", false); code != 0 || h.calls.Load() != 2 {
+	if code := h.e.Step(t.Context(), "a"); code != 0 || h.calls.Load() != 2 {
 		t.Fatalf("first new due slot did not run: exit=%d, calls=%d", code, h.calls.Load())
 	}
 	runs, err := h.st.ListRuns("a", 10)
@@ -396,11 +400,11 @@ func TestResumeBeforeFirstStepDoesNotReopenPausedSlot(t *testing.T) {
 	h.account("a", true)
 	h.setEnabled("a", false, at("07:58:00"))
 	h.setEnabled("a", true, at("07:59:00").Add(time.Millisecond))
-	h.step("a", "07:59:01", false)
+	h.step("a", "07:59:01")
 	if h.calls.Load() != 0 {
 		t.Fatal("first step replayed a slot from before resume")
 	}
-	if code := h.step("a", "13:00:01", false); code != 0 || h.calls.Load() != 1 {
+	if code := h.step("a", "13:00:01"); code != 0 || h.calls.Load() != 1 {
 		t.Fatalf("new due slot did not run: exit=%d, calls=%d", code, h.calls.Load())
 	}
 }
@@ -408,13 +412,13 @@ func TestResumeBeforeFirstStepDoesNotReopenPausedSlot(t *testing.T) {
 func TestStaleStepDoesNotRecordMissedSlotAfterResume(t *testing.T) {
 	h := newHarness(t)
 	h.account("a", true)
-	h.step("a", "07:58:00", false)
+	h.step("a", "07:58:00")
 	h.e.Now = func() time.Time {
 		h.setEnabled("a", false, at("07:58:01"))
 		h.setEnabled("a", true, at("13:09:00"))
 		return at("13:10:00")
 	}
-	if code := h.e.Step(t.Context(), "a", false); code != 0 {
+	if code := h.e.Step(t.Context(), "a"); code != 0 {
 		t.Fatalf("stale step exited %d", code)
 	}
 	if st := h.state("a"); st.LastSlot != "" || !parseTime(st.TrackingSince).Equal(at("13:09:00")) {
@@ -431,13 +435,20 @@ func TestRequestResultSurvivesResumeWithoutOverwritingTracking(t *testing.T) {
 		h.now = at("13:09:01")
 		return h.response()
 	})
-	if code := h.step("a", "07:59:01", false); code != 0 {
+	if code := h.step("a", "07:59:01"); code != 0 {
 		t.Fatalf("claimed request did not finish: exit=%d", code)
 	}
-	h.step("a", "13:10:00", false)
+	h.step("a", "13:10:00")
 	if st := h.state("a"); st.Running() || st.LastSlot != iso(at("07:59:00")) || st.LastSuccessSlot != st.LastSlot {
 		t.Fatalf("the completed request or resume boundary was lost: %+v", st)
 	}
+}
+
+type logSink chan string
+
+func (s logSink) Write(p []byte) (int, error) {
+	s <- string(p)
+	return len(p), nil
 }
 
 func TestWebhookFailureDoesNotLogURLOrTransportDetails(t *testing.T) {
@@ -450,8 +461,8 @@ func TestWebhookFailureDoesNotLogURLOrTransportDetails(t *testing.T) {
 	h.e.HTTP.Transport = nativeTransport(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("secret-transport-details")
 	})
-	logs := make(chan string, 1)
-	h.e.Logf = func(format string, args ...any) { logs <- fmt.Sprintf(format, args...) }
+	logs := make(logSink, 1)
+	h.e.Logger = slog.New(slog.NewJSONHandler(logs, nil))
 	h.e.notify("a", "failed", "example")
 	select {
 	case msg := <-logs:
@@ -476,10 +487,10 @@ func TestConcurrentStepsOnOneAccountSendOnce(t *testing.T) {
 		return h.response()
 	})
 	first := make(chan int)
-	go func() { first <- h.e.Step(context.Background(), "a", false) }()
+	go func() { first <- h.e.Step(context.Background(), "a") }()
 	<-started
-	if code := h.e.Step(context.Background(), "a", true); code != 75 {
-		t.Fatalf("overlapping manual run should be refused, got %d", code)
+	if code := h.e.Step(context.Background(), "a"); code != 75 {
+		t.Fatalf("overlapping run should be refused, got %d", code)
 	}
 	close(release)
 	if code := <-first; code != 0 || h.calls.Load() != 1 {
@@ -522,7 +533,7 @@ func TestShutdownDuringRequestIsAFailureNotASuccess(t *testing.T) {
 		return nil, r.Context().Err()
 	})
 	h.now = at("07:59:01")
-	if code := h.e.Step(ctx, "a", false); code != 1 {
+	if code := h.e.Step(ctx, "a"); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
 	if st := h.state("a"); st.LastSuccessSlot != "" || st.Running() {

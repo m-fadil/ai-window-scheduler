@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,8 +25,10 @@ const (
 )
 
 type settingsView struct {
-	Stored store.Settings
-	Active *store.Settings
+	Stored                  store.Settings
+	Active                  *store.Settings
+	ActiveWebhookConfigured bool
+	RestartRequired         bool
 }
 
 func flockSettings(f *os.File, mode int) error {
@@ -112,7 +115,8 @@ func (c cli) withSettingsView(st *store.Store, fn func(settingsView) error) erro
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return err
 		}
-		return fn(settingsView{Stored: stored, Active: &active})
+		return fn(settingsView{Stored: stored, Active: &active.Settings,
+			ActiveWebhookConfigured: active.WebhookFingerprint != "", RestartRequired: !active.Matches(stored)})
 	default:
 		return err
 	}
@@ -121,6 +125,13 @@ func (c cli) withSettingsView(st *store.Store, fn func(settingsView) error) erro
 func validateSettings(s store.Settings) (engine.Config, error) {
 	if s.TZ == "" || s.TZ == "Local" {
 		return engine.Config{}, fmt.Errorf("invalid timezone %q: specify a named time zone", s.TZ)
+	}
+	if s.Webhook != "" {
+		u, err := url.Parse(s.Webhook)
+		if err != nil || u.Hostname() == "" || u.User != nil || strings.Contains(s.Webhook, "#") ||
+			(u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()))) {
+			return engine.Config{}, errors.New("webhook requires HTTPS without userinfo or fragment (HTTP allowed for loopback only)")
+		}
 	}
 	cfg, err := engine.BuildConfig(s)
 	if err != nil {
@@ -176,24 +187,9 @@ func (c cli) configShow(args []string) error {
 	if fs.NArg() != 0 {
 		return usageError("config show takes no positional arguments")
 	}
-	path := dbPath(c.dataDir)
-	var view settingsView
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		view.Stored = defaults()
-	} else if err != nil {
+	view, err := c.readSettingsView()
+	if err != nil {
 		return err
-	} else {
-		st, err := store.Open(path, true)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-		if err := c.withSettingsView(st, func(v settingsView) error {
-			view = v
-			return nil
-		}); err != nil {
-			return err
-		}
 	}
 	result := struct {
 		Stored          displayedSettings  `json:"stored"`
@@ -202,8 +198,9 @@ func (c cli) configShow(args []string) error {
 	}{Stored: displaySettings(view.Stored)}
 	if view.Active != nil {
 		active := displaySettings(*view.Active)
+		active.WebhookConfigured = view.ActiveWebhookConfigured
 		result.Active = &active
-		result.RestartRequired = *view.Active != view.Stored
+		result.RestartRequired = view.RestartRequired
 	}
 	if *asJSON {
 		return json.NewEncoder(c.out).Encode(result)
@@ -247,9 +244,8 @@ func (c cli) readWebhook(path string) (string, error) {
 		return "", usageError("webhook input exceeds %d bytes", maxBytes)
 	}
 	value := strings.TrimSpace(string(data))
-	u, err := url.Parse(value)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Fragment != "" {
-		return "", usageError("webhook input must be an absolute HTTP(S) URL without a fragment")
+	if value == "" {
+		return "", usageError("webhook input is empty; use --clear-webhook to remove it")
 	}
 	return value, nil
 }
@@ -288,9 +284,6 @@ func (c cli) configSet(args []string) error {
 	if *clearWebhook && visited["webhook-file"] {
 		return usageError("--webhook-file and --clear-webhook are mutually exclusive")
 	}
-	if visited["effort"] && !validCodexEffort(changes.Effort) {
-		return usageError("effort must be off, none, minimal, low, medium, high or xhigh")
-	}
 	if visited["webhook-file"] {
 		var err error
 		changes.Webhook, err = c.readWebhook(*webhookFile)
@@ -298,6 +291,11 @@ func (c cli) configSet(args []string) error {
 			return err
 		}
 	}
+	volume, err := c.lockForWrite(false)
+	if err != nil {
+		return err
+	}
+	defer volume.Close()
 	st, err := c.openWrite()
 	if err != nil {
 		return err

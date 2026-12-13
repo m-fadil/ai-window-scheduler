@@ -15,5 +15,6 @@ COPY --from=build /out/awsched /usr/local/bin/awsched
 ENV DATA_DIR=/data TZ=Asia/Jakarta
 VOLUME /data
 USER 1000:1000
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/usr/local/bin/awsched", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/awsched"]
 CMD ["serve"]

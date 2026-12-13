@@ -6,10 +6,11 @@ Use it when you want several provider accounts to make scheduled requests withou
 
 ## Features
 
-- Daily schedules with an IANA time zone, bounded concurrency, a configurable catch-up window, and staggered starts.
+- Daily schedules with an IANA time zone, schedule preview, bounded concurrency, a configurable catch-up window, and staggered starts.
 - Durable, per-account slot claims in SQLite. A claimed slot is not retried after failure or restart.
 - Account onboarding, credential replacement, configuration, status, and run history through one CLI.
-- Local health checks and JSON status without calling providers; optional failure webhooks.
+- Offline backup and restore, local diagnostics, JSON status and history, and optional failure webhooks.
+- Explicit one-request provider tests, separate from scheduler claims and history.
 - A minimal, non-root Docker image. There is no web UI, listening port, or inbound HTTP API.
 
 ## Installation and quick start
@@ -52,24 +53,7 @@ Install Docker Engine and the Docker Compose plugin. Go is included in the build
 docker build -t ai-window-scheduler:local .
 ```
 
-The repository does not ship a Compose file. Save this example as `compose.yaml` in your deployment directory:
-
-```yaml
-services:
-  scheduler:
-    image: ai-window-scheduler:local
-    restart: unless-stopped
-    volumes:
-      - scheduler-data:/data
-    healthcheck:
-      test: ["CMD", "awsched", "healthcheck"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-
-volumes:
-  scheduler-data:
-```
+Use the included [`compose.yaml`](compose.yaml) from the checkout. It uses a persistent named volume and the image's built-in health check.
 
 ```sh
 docker compose up -d
@@ -110,7 +94,11 @@ For a custom gateway, save a private `custom-credentials.json`:
 
 The scheduler appends `/chat/completions` to `base_url` and sends the key as a bearer token. Use HTTPS unless you operate a trusted private endpoint. Do not include userinfo, a query, or a fragment in `base_url`. Provider redirects are not followed. To change a custom model or key, replace the credential file for that account through the CLI.
 
-Keep `DATA_DIR` and its backups private. The scheduler creates account directories with mode `0700` and writes credentials atomically with mode `0600`. For Codex OAuth, refreshed tokens are saved to the scheduler's account file, not to the host file you originally imported. Do not share the same rotating session with another account ID or CLI. If a refresh token is permanently rejected, reauthenticate with the provider and replace the account's credentials. Treat daemon logs as private too: successful requests can log a reply excerpt.
+Keep `DATA_DIR`, source files and backups private. The scheduler creates account directories with mode `0700` and writes credentials atomically with mode `0600`. For Codex OAuth, refreshed tokens are saved to the scheduler's account file, not to the host file you originally imported. Do not share the same rotating session with another account ID or CLI. If a refresh token is permanently rejected, reauthenticate with the provider and replace the account's credentials.
+
+New scheduled requests store outcome metadata, not reply text. Existing history and backups can still contain old reply bodies. Only `serve --log-replies` logs excerpts (up to 1,000 characters); keep debug logs private. Stored prompts and webhook URLs are sensitive data in SQLite. Store your data directory outside the checkout.
+
+Public Responses requests use a 1,024-token output limit. Claude and most custom gateways use 256. Custom gateways using recognized reasoning models use `max_completion_tokens` with a 1,024-token limit instead of `max_tokens`. The private ChatGPT Codex backend does not support the public API's output limit. These limits do not cap input costs or guarantee a completed response.
 
 ## CLI reference
 
@@ -118,14 +106,19 @@ The examples below use `awsched` on `PATH`; use `./awsched` for a binary built i
 
 | Command | Purpose |
 | --- | --- |
-| `awsched serve` | Run the scheduler in the foreground. |
+| `awsched serve [--json] [--log-replies]` | Run in the foreground. Use structured JSON logs or explicitly opt in to private reply excerpts. |
+| `awsched doctor` | Check local permissions, database integrity, settings and credentials without sending requests. Works when stopped. |
+| `awsched schedule preview [--count N] [--json]` | Show 1–100 upcoming slots (default 5). Uses the active schedule, otherwise stored settings or defaults. |
 | `awsched status [ID] [--json]` | Show daemon state, the next active slot, local credential status, and recent outcomes. A report can succeed even if an account is unhealthy. |
 | `awsched account add ID --provider NAME --credentials FILE` | Register and enable an account after storing validated credentials. Accepts `-` for stdin. |
 | `awsched account credentials replace ID --credentials FILE` | Replace credentials without changing provider, account settings, or history. Accepts `-` for stdin. |
 | `awsched account set ID [--model MODEL] [--effort EFFORT] [--prompt TEXT]` | Edit request settings. Model overrides apply to Codex and Claude; effort applies only to Codex. Use `--prompt=''` to inherit the scheduler prompt. |
 | `awsched account enable ID` / `awsched account disable ID` | Enable or pause scheduling without deleting account data. An already-claimed request may finish. Re-enabling does not catch up slots from the pause. |
 | `awsched config show [--json]` / `awsched config set [OPTIONS]` | Inspect or update scheduler settings. |
-| `awsched history ID [--limit N]` | Show up to 200 recent attempts (20 by default) without dumping reply bodies. |
+| `awsched account test ID [--no-refresh]` | Send one **billable** diagnostic request, even for a disabled account. Does not claim a slot or change history. Use `--no-refresh` to avoid exchanging or rotating OAuth tokens. |
+| `awsched account delete ID --yes` | With the scheduler stopped, permanently remove the account, history and local credentials. Does not revoke provider access or erase backups. |
+| `awsched history ID [--limit N] [--json]` | Show up to 200 recent attempts (20 by default) without dumping reply bodies. |
+| `awsched backup DIR` / `awsched restore DIR` | Copy a stopped scheduler to a new private directory, or restore it into an empty volume. |
 | `awsched healthcheck` | Exit `0` when healthy or `1` if the daemon is inactive or an enabled account has a health issue. |
 | `awsched --version` | Print the binary version or build revision. |
 
@@ -140,10 +133,10 @@ Account IDs are 1–64 lowercase ASCII letters, digits, hyphens, or underscores 
 | `DATA_DIR` | `/data` | Writable data directory shared by the daemon and CLI. |
 | `SCHEDULE_TIMES` | `07:59,13:00` | `--times`: comma-separated daily times in 24-hour `HH:MM` format. |
 | `TZ` | `Asia/Jakarta` | `--tz`: explicit schedule time zone, such as `UTC` or `Europe/London`. `Local` is not supported. |
-| `CATCH_UP_SECONDS` | `60` | `--catch-up`: nonnegative window for starting a late slot, in seconds. |
+| `CATCH_UP_SECONDS` | `60` | `--catch-up`: nonnegative window for starting a late slot, in seconds. Zero disables restart catch-up; a running daemon still has up to five seconds to dispatch a new slot. |
 | `REQUEST_TIMEOUT` | `90` | `--timeout`: positive request deadline in seconds, including OAuth refresh when needed. |
 | `CONCURRENCY` | `6` | `--concurrency`: maximum parallel accounts, at least `1`. |
-| `START_STAGGER_SECONDS` | `3` | `--jitter`: nonnegative start delay ceiling in seconds, capped at half the catch-up window. |
+| `START_STAGGER_SECONDS` | `3` | `--jitter`: nonnegative start delay ceiling in seconds, capped at half the remaining window and disabled with zero catch-up. |
 | `PROMPT` | `Reply only OK. Do not use tools.` | `--prompt`: nonempty default prompt for accounts without an override. |
 | `EFFORT` | `low` | `--effort`: default for new Codex accounts. `off` omits the reasoning parameter. |
 
@@ -172,11 +165,24 @@ awsched config show --json
 
 Changes are validated together and take effect when `serve` is restarted (`docker compose restart scheduler` for the example deployment). `config show --json` distinguishes `stored` from `active`; `active` is `null` when the daemon is stopped. Status and health checks continue to use the active schedule until restart.
 
-To receive failure notifications, put a webhook URL in a private file and run `awsched config set --webhook-file ./webhook-url.txt`. Use `--webhook-file -` for stdin or `--clear-webhook` to remove it, then restart. The scheduler makes a best-effort JSON `POST` with `account`, `event` (`failed` or `missed`), `message`, and `text`. It does not retry delivery. `config show` reports whether a webhook is configured without exposing the URL.
+To receive failure notifications, put an HTTPS webhook URL in a private file and run `awsched config set --webhook-file ./webhook-url.txt`. HTTP is accepted only for loopback destinations. Userinfo, fragments and redirects are not supported. If upgrading from a non-loopback HTTP webhook, replace it or use `--clear-webhook` before restarting. Use `--webhook-file -` for stdin. The scheduler makes a best-effort JSON `POST` with `account`, `event` (`failed` or `missed`), `message`, and `text`. It does not retry delivery. `config show` reports whether a webhook is configured without exposing the URL.
+
+## Backup and recovery
+
+Stop the daemon (including standbys) and wait for other commands to finish. Use a new destination outside `DATA_DIR`. To restore, choose an empty or absent data directory; never merge a backup into live storage.
+
+```sh
+awsched backup /private/backups/scheduler-01
+DATA_DIR=/private/restored-scheduler awsched restore /private/backups/scheduler-01
+DATA_DIR=/private/restored-scheduler awsched doctor
+```
+
+Backups include the database, committed WAL changes, credential index and account files. They are **not encrypted**. Restore only trusted snapshots: checksums detect damage, not malicious changes. If a restore is interrupted, keep the original backup and retry into an empty directory. Restoring an old claim history can replay a newer slot, and a restored OAuth grant may be stale. Do not run both copies.
 
 ## Scheduling and upgrades
 
-- A slot is claimed durably before inference. There is **at most one scheduler attempt per account per slot**, not a guarantee of provider delivery or completion. Restarting or moving the clock backward does not replay a claimed slot.
+- A slot and its history entry are claimed together before inference. There is **at most one scheduler attempt per account per slot**, not a guarantee of provider delivery or completion. Restarting or moving the clock backward does not replay a claimed slot. An interrupted attempt stays visible in history.
+- Use exactly two digits for both hours and minutes. During daylight-saving changes nonexistent wall times are skipped and repeated times run only on the first occurrence.
 - The scheduler can pick up a recent unclaimed slot after restart within the catch-up window. It does not replay a backlog. Older tracked slots can be recorded as missed; limited concurrency can make later accounts miss the window.
 - Changing the slot times or time zone restarts schedule tracking without deleting history. A data-directory lock allows only one active scheduler per volume.
 - Provider response reads are capped at 1 MiB. An HTTP success status without a
@@ -221,7 +227,13 @@ Dockerfile         Multi-stage build and minimal runtime image
 go test ./...
 go vet ./...
 go test -cover ./...
+go test -race ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+docker build -t ai-window-scheduler:local .
+bash scripts/docker-smoke.sh
 ```
+
+The Docker smoke test requires Compose v2 and `jq`. It recreates an isolated, network-disabled deployment and checks persistence. Version tags such as `v1.0.0` trigger a GitHub release with `awsched-linux-amd64`, `awsched-linux-arm64` and `SHA256SUMS`. Verify downloads with `sha256sum -c SHA256SUMS` in the release directory.
 
 ## Contributing
 
@@ -232,4 +244,4 @@ synthetic credentials in examples and tests.
 
 ## License
 
-This repository does not currently contain a license file. Do not assume that an open-source license has been granted.
+[MIT](LICENSE)

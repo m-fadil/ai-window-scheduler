@@ -6,9 +6,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"unicode"
 )
 
-const maxResponse = 1 << 20
+const (
+	maxResponse     = 1 << 20
+	textOutputLimit = 256
+	// Responses and reasoning chat models count hidden reasoning against the cap.
+	reasoningOutputLimit = 1024
+)
+
+func validHeaderCredential(value string) bool {
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return value != ""
+}
 
 // NewHTTPClient prevents forwarding provider secrets on redirects.
 func NewHTTPClient() *http.Client {
@@ -36,8 +51,8 @@ func CredentialProblem(dataDir, id string, spec *Spec) string {
 	return ""
 }
 
-// RunNative sends at most one inference request. A refresh, if due, is stored
-// durably before inference, and provider error bodies are not logged.
+// RunNative sends at most one inference request. Any refresh is stored durably
+// before inference, and provider error bodies are not logged.
 func RunNative(ctx context.Context, client *http.Client, dir, id, name string, p Params) (reply, tokens string, err error) {
 	defer func() {
 		if err != nil && ctx.Err() != nil {

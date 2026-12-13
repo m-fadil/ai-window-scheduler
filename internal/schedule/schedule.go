@@ -4,7 +4,6 @@ package schedule
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -14,25 +13,29 @@ type Clock struct{ Hour, Minute int }
 
 func (c Clock) String() string { return fmt.Sprintf("%02d:%02d", c.Hour, c.Minute) }
 
+func (c Clock) sinceMidnight() time.Duration {
+	return time.Duration(c.Hour*60+c.Minute) * time.Minute
+}
+
 // Parse reads "HH:MM,HH:MM" into sorted, de-duplicated clocks.
 func Parse(raw string) ([]Clock, error) {
 	seen := map[Clock]bool{}
 	var out []Clock
-	for _, entry := range strings.Split(raw, ",") {
-		h, m, ok := strings.Cut(strings.TrimSpace(entry), ":")
-		hour, errH := strconv.Atoi(h)
-		minute, errM := strconv.Atoi(m)
-		if !ok || errH != nil || errM != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+	for entry := range strings.SplitSeq(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		parsed, err := time.Parse("15:04", entry)
+		// The Go layout also accepts single-digit hours.
+		if err != nil || len(entry) != len("15:04") {
 			return nil, fmt.Errorf("invalid times %q (expected HH:MM,HH:MM)", raw)
 		}
-		c := Clock{hour, minute}
+		c := Clock{parsed.Hour(), parsed.Minute()}
 		if !seen[c] {
 			seen[c] = true
 			out = append(out, c)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].Hour*60+out[i].Minute < out[j].Hour*60+out[j].Minute
+		return out[i].sinceMidnight() < out[j].sinceMidnight()
 	})
 	return out, nil
 }
@@ -46,32 +49,70 @@ func Label(times []Clock) string {
 	return strings.Join(parts, ",")
 }
 
-func at(day time.Time, c Clock, loc *time.Location) time.Time {
-	return time.Date(day.Year(), day.Month(), day.Day(), c.Hour, c.Minute, 0, 0, loc)
-}
-
-// Next returns the first slot strictly after now.
+// Next returns the first slot strictly after now. Gaps have no slot and
+// repeated wall times run only on their first occurrence.
 func Next(now time.Time, loc *time.Location, times []Clock) time.Time {
-	now = now.In(loc)
-	for _, day := range []time.Time{now, now.AddDate(0, 0, 1)} {
-		for _, c := range times {
-			if t := at(day, c, loc); t.After(now) {
-				return t
-			}
-		}
-	}
-	return time.Time{}
+	return adjacent(now.In(loc).Add(time.Nanosecond), times, true)
 }
 
-// Latest returns the most recent slot at or before now.
+// Latest returns the most recent slot at or before now, using the same
+// gap and fold rules as Next.
 func Latest(now time.Time, loc *time.Location, times []Clock) time.Time {
-	now = now.In(loc)
-	for _, day := range []time.Time{now, now.AddDate(0, 0, -1)} {
-		for i := len(times) - 1; i >= 0; i-- {
-			if t := at(day, times[i], loc); !t.After(now) {
-				return t
+	return adjacent(now.In(loc), times, false)
+}
+
+// Search one constant-offset interval at a time. Crossing a transition
+// restarts the search on the other side, even if the calendar date changed.
+func adjacent(cursor time.Time, times []Clock, forward bool) time.Time {
+	if len(times) == 0 {
+		return time.Time{}
+	}
+	for {
+		start, end := cursor.ZoneBounds()
+		first := start
+		if !start.IsZero() {
+			// A rollback repeats the preceding wall times at the start
+			// of this interval. Exclude that entire prefix in both directions.
+			_, before := start.Add(-time.Second).Zone()
+			_, after := cursor.Zone()
+			if before > after {
+				first = start.Add(time.Duration(before-after) * time.Second)
+				if forward && cursor.Before(first) {
+					cursor = first
+				}
 			}
 		}
+		slot := atOffset(cursor, times, forward)
+		if forward && end.After(cursor) && !slot.Before(end) {
+			cursor = end
+			continue
+		}
+		if !forward && !start.IsZero() && slot.Before(first) {
+			cursor = start.Add(-time.Nanosecond)
+			continue
+		}
+		return slot
 	}
-	return time.Time{}
+}
+
+// atOffset finds the nearest slot, inclusive, assuming the offset stays
+// constant. Only under that assumption are wall days exactly 24 hours.
+func atOffset(cursor time.Time, times []Clock, forward bool) time.Time {
+	h, m, s := cursor.Clock()
+	elapsed := time.Duration(h*3600+m*60+s)*time.Second + time.Duration(cursor.Nanosecond())
+	i := sort.Search(len(times), func(i int) bool {
+		at := times[i].sinceMidnight()
+		return at > elapsed || (forward && at == elapsed)
+	})
+	if !forward {
+		i--
+	}
+	switch {
+	case i < 0:
+		return cursor.Add(times[len(times)-1].sinceMidnight() - elapsed - 24*time.Hour)
+	case i == len(times):
+		return cursor.Add(times[0].sinceMidnight() - elapsed + 24*time.Hour)
+	default:
+		return cursor.Add(times[i].sinceMidnight() - elapsed)
+	}
 }

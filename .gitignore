@@ -5,3 +5,9 @@ auth.json
 .credentials.json
 .credentials-*
 custom-credentials.json
+webhook-url.txt
+state.db
+state.db-*
+*.lock
+/coverage.out
+/dist/

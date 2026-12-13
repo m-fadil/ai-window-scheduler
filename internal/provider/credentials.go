@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -92,16 +93,52 @@ func credentialDir(root *os.Root, id string, create bool) (*os.Root, error) {
 	return root.OpenRoot(id)
 }
 
+// The daemon normally reads one volume. Cache only immutable routing
+// metadata, never legacy inline secrets or account credential file contents.
+// Writers always read a private, up-to-date copy under the index lock.
+var routes struct {
+	sync.Mutex
+	info    os.FileInfo
+	entries credentialFile
+}
+
+func lookupCredential(root *os.Root, id string) (credentialEntry, bool, error) {
+	routes.Lock()
+	defer routes.Unlock()
+	info, err := root.Lstat(credentialIndex)
+	if errors.Is(err, os.ErrNotExist) {
+		return credentialEntry{}, false, nil
+	}
+	if err != nil {
+		return credentialEntry{}, false, fmt.Errorf("read credentials.json: %w", err)
+	}
+	if routes.info == nil || !os.SameFile(routes.info, info) || routes.info.Mode() != info.Mode() ||
+		routes.info.Size() != info.Size() || routes.info.Sys().(*syscall.Stat_t).Ctim != info.Sys().(*syscall.Stat_t).Ctim {
+		entries, err := readIndex(root)
+		if err != nil {
+			return credentialEntry{}, false, err
+		}
+		for key, entry := range entries {
+			if len(entry.Creds) != 0 {
+				entry.Creds = json.RawMessage("null")
+				entries[key] = entry
+			}
+		}
+		routes.info, routes.entries = info, entries
+	}
+	entry, ok := routes.entries[id]
+	return entry, ok, nil
+}
+
 func openCredential(root *os.Root, id, name string) (*os.Root, string, error) {
 	path, err := accountCredentialPath(id, name)
 	if err != nil {
 		return nil, "", err
 	}
-	entries, err := readIndex(root)
+	entry, ok, err := lookupCredential(root, id)
 	if err != nil {
 		return nil, "", err
 	}
-	entry, ok := entries[id]
 	if !ok {
 		return nil, "", errors.New("credentials missing; use awsched account credentials replace")
 	}
@@ -235,6 +272,48 @@ func (a *LockedAccountCredentials) write(name string, raw json.RawMessage) error
 			return syncDir(a.root)
 		}
 		entries[a.id] = credentialEntry{Provider: name, File: path}
+		return writeIndex(a.root, entries)
+	})
+}
+
+// Remove deletes only the account's canonical file and index entry. An
+// interrupted removal is repeatable; never remove an unrelated directory tree.
+func (a *LockedAccountCredentials) Remove(name string) error {
+	return withCredentialLock(a.ctx, a.root, indexLock, func() error {
+		entries, err := readIndex(a.root)
+		if err != nil {
+			return err
+		}
+		entry, indexed := entries[a.id]
+		if indexed && entry.Provider != name {
+			return errors.New("credential index provider mismatch; resolve before deleting")
+		}
+		if spec, supported := Get(name); supported {
+			if entry.File != "" && entry.File != filepath.Join(a.id, spec.credentialFilename) {
+				return errors.New("noncanonical credential path; resolve before deleting")
+			}
+			account, err := credentialDir(a.root, a.id, false)
+			if err == nil {
+				defer account.Close()
+				if err := account.Remove(spec.credentialFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if err := syncDir(account); err != nil {
+					return err
+				}
+				if err := a.root.Remove(a.id); err != nil && !errors.Is(err, syscall.ENOTEMPTY) {
+					return err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		} else if entry.File != "" {
+			return errors.New("unsupported external credential file; archive it and resolve the index before deleting")
+		}
+		if !indexed {
+			return syncDir(a.root)
+		}
+		delete(entries, a.id)
 		return writeIndex(a.root, entries)
 	})
 }

@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -74,9 +74,39 @@ func (c cli) openWrite() (*store.Store, error) {
 	return store.Open(dbPath(c.dataDir), false)
 }
 
+func (c cli) lockForWrite(exclusive bool) (*os.File, error) {
+	if !exclusive {
+		if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	return c.lockDataDir(exclusive)
+}
+
+// Directory locks keep offline operations mutually exclusive with daemon
+// activity, CLI writes and diagnostic reads, without creating a lock file.
+func (c cli) lockDataDir(exclusive bool) (*os.File, error) {
+	f, err := os.OpenFile(c.dataDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	mode := syscall.LOCK_SH
+	if exclusive {
+		mode = syscall.LOCK_EX
+	}
+	if err := flockSettings(f, mode|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errors.New("data directory is busy; stop the scheduler and wait for other commands to finish")
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
 // lockDaemon blocks (as a standby) until this process owns the data volume,
 // so two containers sharing a volume cannot both schedule.
-func lockDaemon(ctx context.Context, dataDir string) (*os.File, error) {
+func lockDaemon(ctx context.Context, dataDir string, logger *slog.Logger) (*os.File, error) {
 	f, err := os.OpenFile(filepath.Join(dataDir, "daemon.lock"), os.O_CREATE|os.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
@@ -88,7 +118,7 @@ func lockDaemon(ctx context.Context, dataDir string) (*os.File, error) {
 			f.Close()
 			return nil, err
 		}
-		log.Printf("another scheduler owns %s; waiting %s", f.Name(), daemonRetry)
+		logger.Warn("waiting for scheduler lock", "retry", daemonRetry)
 		select {
 		case <-time.After(daemonRetry):
 		case <-ctx.Done():
@@ -111,52 +141,64 @@ func loadStartupConfig(st *store.Store) (engine.Config, error) {
 	return cfg, err
 }
 
-func (c cli) serve() int {
+func (c cli) serve(asJSON, logReplies bool) int {
 	dataDir := c.dataDir
-	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
+	var handler slog.Handler
+	if asJSON {
+		handler = slog.NewJSONHandler(c.errOut, nil)
+	} else {
+		handler = slog.NewTextHandler(c.errOut, nil)
+	}
+	logger := slog.New(handler)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		log.Printf("cannot create %s: %v", dataDir, err)
+	volume, err := c.lockForWrite(false)
+	if err != nil {
+		logger.Error("cannot access data directory", "error", err)
 		return 1
 	}
-	lock, err := lockDaemon(ctx, dataDir)
+	defer volume.Close()
+	lock, err := lockDaemon(ctx, dataDir, logger)
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0
 		}
-		log.Printf("cannot lock data volume: %v", err)
+		logger.Error("cannot lock data volume", "error", err)
 		return 1
 	}
 	defer lock.Close()
 
 	if err := provider.MigrateCredentials(ctx, dataDir); err != nil {
-		log.Printf("scheduler stopped: cannot migrate credentials: %v", err)
+		logger.Error("cannot migrate credentials", "error", err)
 		return 1
 	}
 
 	st, err := store.Open(dbPath(dataDir), false)
 	if err != nil {
-		log.Printf("scheduler stopped: %v", err)
+		logger.Error("scheduler stopped", "error", err)
 		return 1
 	}
 	defer st.Close()
 	cfg, err := loadStartupConfig(st)
 	if err != nil {
-		log.Printf("scheduler stopped: %v", err)
+		logger.Error("scheduler stopped", "error", err)
+		return 1
+	}
+	if err := st.RecoverRequests(); err != nil {
+		logger.Error("cannot recover interrupted requests", "error", err)
 		return 1
 	}
 	release, err := c.activateSettings(st, cfg.Settings)
 	if err != nil {
-		log.Printf("cannot publish active scheduler settings: %v", err)
+		logger.Error("cannot publish active scheduler settings", "error", err)
 		return 1
 	}
 	defer release()
 	eng := engine.New(st, dataDir, cfg)
-	eng.Logf = log.Printf
-	log.Printf("starting: times=%s tz=%s timeout=%ds catch_up=%ds concurrency=%d",
-		cfg.Times, cfg.TZ, cfg.Timeout, cfg.CatchUp, cfg.Concurrency)
+	eng.Logger, eng.LogReplies = logger, logReplies
+	logger.Info("scheduler started", "times", cfg.Times, "tz", cfg.TZ, "timeout", cfg.Timeout,
+		"catch_up", cfg.CatchUp, "concurrency", cfg.Concurrency, "log_replies", logReplies)
 	eng.Run(ctx)
 	return 0
 }

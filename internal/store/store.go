@@ -1,12 +1,14 @@
 // Package store persists accounts, per-account slot state and run history in
 // SQLite. Commits are synchronous=FULL so a slot claim survives a crash: the
-// scheduler records the claim before it starts the CLI (at-most-once).
+// scheduler records the claim before sending a request (at-most-once).
 package store
 
 import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"regexp"
 	"time"
 
@@ -24,7 +26,11 @@ type Store struct{ db *sql.DB }
 
 // Open opens (creating if needed) the database at path.
 func Open(path string, readOnly bool) (*Store, error) {
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := (&url.URL{Scheme: "file", Path: abs}).String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	if readOnly {
 		dsn += "&mode=ro"
 	} else {
@@ -300,16 +306,12 @@ auth_error=?,native_status=?,native_checked_at=? WHERE account_id=?`,
 	return err
 }
 
-// SaveScheduleStep persists scheduling decisions, including the durable
-// request claim, only while the account is enabled and has not resumed since
-// the decision was made.
+// SaveScheduleStep ignores stale decisions made before a pause or resume.
 func (s *Store) SaveScheduleStep(st *State, previousTrackingSince string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE state SET schedule=?,tracking_since=?,last_slot=?,slot_ok=?,slot_error=?,
-running_started_at=?,running_slot=?,last_ok=?,last_error=?,auth_error=?
-WHERE account_id=? AND tracking_since=?
+	res, err := s.db.Exec(`UPDATE state SET schedule=?,tracking_since=?,last_slot=?,slot_ok=?,slot_error=?,auth_error=?
+WHERE account_id=? AND tracking_since=? AND running_started_at=''
 AND EXISTS (SELECT 1 FROM accounts WHERE id=state.account_id AND enabled=1)`,
-		st.Schedule, st.TrackingSince, st.LastSlot, nb(st.SlotOK), st.SlotError, st.RunningStarted,
-		st.RunningSlot, nb(st.LastOK), st.LastError, st.AuthError, st.AccountID, previousTrackingSince)
+		st.Schedule, st.TrackingSince, st.LastSlot, nb(st.SlotOK), st.SlotError, st.AuthError, st.AccountID, previousTrackingSince)
 	if err != nil {
 		return false, err
 	}
@@ -317,13 +319,103 @@ AND EXISTS (SELECT 1 FROM accounts WHERE id=state.account_id AND enabled=1)`,
 	return n != 0, err
 }
 
-// SaveRequestResult can complete an already claimed request after a pause or
-// resume, without replacing the account's current tracking interval.
-func (s *Store) SaveRequestResult(st *State) error {
-	_, err := s.db.Exec(`UPDATE state SET slot_ok=?,slot_error=?,last_success_slot=?,
-running_started_at='',running_slot='',last_run_at=?,last_ok=?,last_error=? WHERE account_id=?`,
-		nb(st.SlotOK), st.SlotError, st.LastSuccessSlot, st.LastRunAt, nb(st.LastOK), st.LastError, st.AccountID)
-	return err
+const (
+	RunInProgress  = "Request in progress"
+	RunInterrupted = "Previous request interrupted; claimed slot will not be retried"
+)
+
+var ErrSlotExpired = errors.New("slot expired before claim")
+
+// ClaimSlot checks the clock after obtaining SQLite's writer lock. A stale
+// or disabled account returns a zero start time and never creates an attempt.
+func (s *Store) ClaimSlot(st State, slot, deadline time.Time, now func() time.Time) (time.Time, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer tx.Rollback()
+	start := now().In(slot.Location())
+	if start.Before(slot) {
+		return time.Time{}, nil
+	}
+	if start.After(deadline) {
+		return time.Time{}, ErrSlotExpired
+	}
+	claimed, started := slot.Format(time.RFC3339), start.Format(time.RFC3339Nano)
+	res, err := tx.Exec(`UPDATE state SET last_slot=?,slot_ok=NULL,slot_error='',running_started_at=?,running_slot=?
+WHERE account_id=? AND tracking_since=? AND last_slot=? AND running_started_at=''
+AND EXISTS (SELECT 1 FROM accounts WHERE id=state.account_id AND enabled=1)`,
+		claimed, started, claimed, st.AccountID, st.TrackingSince, st.LastSlot)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return time.Time{}, err
+	}
+	if err := insertRun(tx, Run{AccountID: st.AccountID, Slot: claimed, StartedAt: started, Error: RunInProgress}); err != nil {
+		return time.Time{}, err
+	}
+	return start, tx.Commit()
+}
+
+// FinishRequest commits the outcome and its history together, even if the
+// account was paused or resumed during inference. Never replace tracking_since.
+func (s *Store) FinishRequest(r Run, finishedAt string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE state SET
+slot_ok=CASE WHEN running_slot='' THEN slot_ok ELSE ? END,
+slot_error=CASE WHEN running_slot='' THEN slot_error ELSE ? END,
+last_success_slot=CASE WHEN ? AND running_slot<>'' THEN running_slot ELSE last_success_slot END,
+running_started_at='',running_slot='',last_run_at=?,last_ok=?,last_error=?
+WHERE account_id=? AND running_started_at=? AND running_slot=?`,
+		b2i(r.OK), r.Error, b2i(r.OK), finishedAt, b2i(r.OK), r.Error, r.AccountID, r.StartedAt, r.Slot)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return errors.New("request claim no longer current")
+	}
+	res, err = tx.Exec(`UPDATE runs SET duration_ms=?,ok=?,error=?,tokens=?
+WHERE account_id=? AND slot=? AND started_at=? AND error=?`,
+		r.DurationMS, b2i(r.OK), r.Error, r.Tokens, r.AccountID, r.Slot, r.StartedAt, RunInProgress)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		// Pre-upgrade claims did not have a history row until completion.
+		if err := insertRun(tx, r); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) InterruptRequest(st State) error {
+	return s.FinishRequest(Run{AccountID: st.AccountID, Slot: st.RunningSlot, StartedAt: st.RunningStarted, Error: RunInterrupted}, st.RunningStarted)
+}
+
+// RecoverRequests runs under the daemon lock and also covers paused accounts.
+func (s *Store) RecoverRequests() error {
+	states, err := s.ListStates()
+	if err != nil {
+		return err
+	}
+	for _, st := range states {
+		if st.Running() {
+			if err := s.InterruptRequest(st); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ---- runs ----
@@ -350,6 +442,13 @@ func (s *Store) AddRun(r Run) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := insertRun(tx, r); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertRun(tx *sql.Tx, r Run) error {
 	if _, err := tx.Exec(`INSERT INTO runs(account_id,slot,manual,started_at,duration_ms,ok,error,tokens,reply,tail)
 VALUES(?,?,?,?,?,?,?,?,?,?)`, r.AccountID, r.Slot, b2i(r.Manual), r.StartedAt, r.DurationMS, b2i(r.OK),
 		r.Error, r.Tokens, r.Reply, r.Tail); err != nil {
@@ -359,7 +458,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`, r.AccountID, r.Slot, b2i(r.Manual), r.StartedAt, r
 (SELECT id FROM runs WHERE account_id=? ORDER BY id DESC LIMIT ?)`, r.AccountID, r.AccountID, maxRunsPerAccount); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ListRuns returns the newest runs first; accountID "" means all accounts.
