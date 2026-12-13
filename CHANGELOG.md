@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.2.0
+
+### Claude OAuth
+
+- Import Claude Code `~/.claude/.credentials.json` with the `user:inference` scope. Claude Console API keys remain supported.
+- Refresh expiring OAuth tokens before scheduled requests and save rotated credentials in the account directory. Use a dedicated session to avoid competing with the host CLI for the same refresh token.
+- Use `awsched account test ID --no-refresh` to test inference without rotating tokens.
+
+### CLI
+
+- Show model and effort on each `status` row, including the configured model for custom gateways.
+- List account IDs in sorted order, one per line, with `awsched account list`.
+- Expand command help with arguments, flag values, defaults and examples.
+
+### Downloads
+
+- Linux `amd64` and `arm64` binaries with `SHA256SUMS`.
+- Versioned `linux/amd64` image: `ghcr.io/m-fadil/ai-window-scheduler:v0.2.0`.
+
 ## v0.1.0
 
 ### Scheduler and providers

@@ -140,9 +140,11 @@ func (c cli) readStatus(id string, now time.Time) (statusReport, error) {
 			if spec, ok := provider.Get(a.Provider); !ok {
 				item.Credentials = "unsupported"
 				item.Action = "Register a supported provider; disable this account if it is no longer used."
-			} else if problem := provider.CredentialProblem(c.dataDir, a.ID, spec); problem != "" {
+			} else if model, problem := provider.InspectCredentials(c.dataDir, a.ID, spec); problem != "" {
 				item.Credentials = "needs_attention"
 				item.Action = credentialAdvice(a.ID, problem)
+			} else if model != "" {
+				item.Model = model
 			}
 		}
 		item.Problem = safeRunProblem(state.SlotError)
@@ -179,26 +181,14 @@ func printStatus(w io.Writer, r statusReport) error {
 	}
 	fmt.Fprintln(w)
 	out := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(out, "ACCOUNT\tPROVIDER\tSTATE\tCREDENTIALS\tLAST SLOT\tLAST RUN")
+	fmt.Fprintln(out, "ACCOUNT\tPROVIDER\tMODEL\tEFFORT\tSTATE\tCREDENTIALS\tLAST SLOT\tLAST RUN")
 	for _, a := range r.Accounts {
-		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.Provider, a.State, a.Credentials,
+		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.Provider,
+			statusCell(a.Model), statusCell(a.Effort), a.State, a.Credentials,
 			withTime(a.SlotResult, a.LastSlot), withTime(a.RunResult, a.LastRun))
 	}
 	if err := out.Flush(); err != nil {
 		return err
-	}
-	if len(r.Accounts) == 1 {
-		a := r.Accounts[0]
-		if a.Model != "" {
-			if _, err := fmt.Fprintf(w, "Model: %q\n", a.Model); err != nil {
-				return err
-			}
-		}
-		if a.Effort != "" {
-			if _, err := fmt.Fprintf(w, "Effort: %q\n", a.Effort); err != nil {
-				return err
-			}
-		}
 	}
 	for _, a := range r.Accounts {
 		for _, note := range []string{a.Problem, a.Action} {
@@ -210,6 +200,18 @@ func printStatus(w io.Writer, r statusReport) error {
 		}
 	}
 	return nil
+}
+
+func statusCell(value string) string {
+	if value == "" {
+		return "-"
+	}
+	for _, r := range value {
+		if !strconv.IsPrint(r) {
+			return strconv.Quote(value)
+		}
+	}
+	return value
 }
 
 func withTime(result, at string) string {
@@ -231,7 +233,7 @@ func result(ok *bool) string {
 
 func credentialAdvice(id, problem string) string {
 	if strings.Contains(problem, "Claude Console API key") {
-		return fmt.Sprintf("Supply a Claude Console API key: awsched account credentials replace %s --credentials FILE", id)
+		return fmt.Sprintf("Supply Claude Code OAuth or a Claude Console API key: awsched account credentials replace %s --credentials FILE", id)
 	}
 	if strings.Contains(problem, "private regular file") || strings.Contains(problem, "private directory") || strings.Contains(problem, "permission denied") {
 		return "Check data directory ownership and permissions (credentials 0600, account directory 0700)."
@@ -248,7 +250,7 @@ func credentialAdvice(id, problem string) string {
 // Pre-HTTP versions stored arbitrary subprocess errors and output. Publish only
 // recognized diagnostics (or a generic failure), never historical raw text.
 func safeRunProblem(raw string) string {
-	for _, prefix := range []string{"Codex token refresh: ", "ChatGPT token refresh: "} {
+	for _, prefix := range []string{"Codex token refresh: ", "ChatGPT token refresh: ", "Claude token refresh: "} {
 		if tail, ok := strings.CutPrefix(raw, prefix); ok {
 			return prefix + runProblemDetail(tail)
 		}
@@ -282,6 +284,9 @@ func runProblemDetail(raw string) string {
 	}
 	if strings.HasPrefix(raw, "Scheduled slot ") && strings.HasSuffix(raw, " has no successful completion") {
 		return "Scheduled slot has no successful completion."
+	}
+	if strings.HasPrefix(raw, "Anthropic rejected the refresh token;") {
+		return "Anthropic rejected the refresh token; reauthenticate and replace credentials."
 	}
 	if strings.HasPrefix(raw, "OpenAI rejected the refresh token;") {
 		return "OpenAI rejected the refresh token; reauthenticate and replace credentials."

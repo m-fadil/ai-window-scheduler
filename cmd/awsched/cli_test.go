@@ -60,6 +60,66 @@ func TestCLIHelpAndReadOnlyCommandsOnFreshVolume(t *testing.T) {
 	}
 }
 
+func TestCLIContextualHelpWithoutDataAccess(t *testing.T) {
+	// Help must work even when the data directory cannot be opened.
+	dir := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		command string
+		want    []string
+	}{
+		{"account", []string{"list", "awsched account COMMAND --help"}},
+		{"account list", []string{"one per line", "pending"}},
+		{"account add", []string{"--provider NAME", "codex, claude", "~/.claude/.credentials.json", "user:inference", "--effort EFFORT", "xhigh"}},
+		{"account credentials", []string{"awsched account credentials replace --help"}},
+		{"account credentials replace", []string{"--credentials FILE|-", "stdin", "Claude Code OAuth"}},
+		{"config set", []string{"--times", "HH:MM", "--webhook-file", "--clear-webhook"}},
+	} {
+		args := strings.Fields(tc.command)
+		got := requireCLI(t, dir, "", 0, append(args, "--help")...)
+		if alt := requireCLI(t, dir, "", 0, append([]string{"help"}, args...)...); got != alt {
+			t.Errorf("%s --help and help %s disagree", tc.command, tc.command)
+		}
+		for _, text := range append(tc.want, "Usage: awsched "+tc.command, "Examples:") {
+			if !strings.Contains(got, text) {
+				t.Errorf("%s --help is missing %q:\n%s", tc.command, text, got)
+			}
+		}
+	}
+}
+
+func TestAccountListAndStatusRows(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if got := requireCLI(t, dir, "", 0, "account", "list"); got != "" {
+		t.Fatalf("unexpected empty list: %q", got)
+	}
+	const oauth = `{"claudeAiOauth":{"accessToken":"sk-ant-oat01-private","refreshToken":"sk-ant-ort01-private","expiresAt":1234567890000,"scopes":["user:inference"]}}`
+	requireCLI(t, dir, strings.Replace(oauth, "user:inference", "user:profile", 1), 1, "account", "add", "bad", "--provider", "claude", "--credentials", "-")
+	requireCLI(t, dir, oauth, 0, "account", "add", "z", "--provider", "claude", "--credentials", "-", "--model", "claude-test")
+	requireCLI(t, dir, "", 0, "account", "disable", "z")
+	requireCLI(t, dir, `{"api_key":"sk-test"}`, 0, "account", "add", "a", "--provider", "codex", "--credentials", "-", "--model", "example", "--effort", "low")
+	requireCLI(t, dir, `{"api_key":"private","base_url":"https://example.org","model":"gateway"}`, 0, "account", "add", "b", "--provider", "custom", "--credentials", "-")
+	if got := requireCLI(t, dir, "", 0, "account", "list"); got != "a\nb\nz\n" {
+		t.Fatalf("unexpected IDs: %q", got)
+	}
+	for _, args := range [][]string{{"status"}, {"status", "z"}} {
+		out := requireCLI(t, dir, "", 0, args...)
+		if strings.Contains(out, "private") || strings.Contains(out, "Model:") || strings.Contains(out, "Effort:") {
+			t.Fatalf("unexpected status details: %s", out)
+		}
+		rows := map[string]bool{}
+		for line := range strings.SplitSeq(out, "\n") {
+			rows[strings.Join(strings.Fields(line), " ")] = true
+		}
+		if !rows["z claude claude-test - disabled available never never"] || (len(args) == 1 &&
+			(!rows["a codex example low enabled available never never"] || !rows["b custom gateway - enabled available never never"])) {
+			t.Fatalf("missing status row: %s", out)
+		}
+	}
+}
+
 func TestCLIAccountLifecycleAndSafeHistory(t *testing.T) {
 	dir := t.TempDir()
 	const initial = `{"api_key":"sk-local-initial"}`

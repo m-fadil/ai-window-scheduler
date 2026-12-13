@@ -15,6 +15,28 @@ import (
 	"awsched/internal/store"
 )
 
+func (c cli) accountList() error {
+	path := dbPath(c.dataDir)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	st, err := store.Open(path, true)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	accounts, err := st.ListAccounts()
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		if _, err := fmt.Fprintln(c.out, a.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c cli) accountAdd(args []string) error {
 	id, err := accountID(args)
 	if err != nil {

@@ -178,7 +178,7 @@ func TestConcurrentAccountAddPreservesWinnerCredentials(t *testing.T) {
 	}
 }
 
-func TestClaudeOAuthArchiveCannotOnboardReplaceOrEnable(t *testing.T) {
+func TestIncompleteClaudeOAuthCannotOnboardReplaceOrEnable(t *testing.T) {
 	const raw = `{"claudeAiOauth":{"accessToken":"archived"}}`
 	dir := t.TempDir()
 	st, err := store.Open(dbPath(dir), false)
@@ -199,8 +199,8 @@ func TestClaudeOAuthArchiveCannotOnboardReplaceOrEnable(t *testing.T) {
 		func() error { return c.accountEnable([]string{"archived"}, true) },
 	} {
 		c.in = strings.NewReader(raw)
-		if err := op(); err == nil || !strings.Contains(err.Error(), "Console API key") {
-			t.Fatalf("Claude OAuth: got %v, want API key guidance", err)
+		if err := op(); err == nil || !strings.Contains(err.Error(), "refreshToken") {
+			t.Fatalf("Claude OAuth: got %v, want missing field guidance", err)
 		}
 	}
 	if _, err := st.GetAccount("new"); !errors.Is(err, store.ErrNotFound) {

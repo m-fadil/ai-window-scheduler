@@ -35,7 +35,7 @@ func importForTest(t *testing.T, dir, id, name, raw string) {
 func TestImportKeepsLegacyShapesAndIsolatesAccounts(t *testing.T) {
 	dir := t.TempDir()
 	codex := "  {\"auth_mode\":\"chatgpt\",\"OPENAI_API_KEY\":null,\"tokens\":{\"id_token\":\"id\",\"access_token\":\"old\",\"refresh_token\":\"refresh\",\"account_id\":\"acct\"},\"last_refresh\":\"\",\"profile\":{\"tier\":\"pro\"}}\n"
-	claude := `{"claudeAiOauth":{"accessToken":"local","refreshToken":"refresh","expiresAt":1796979540946,"refreshTokenExpiresAt":1797898371946,"scopes":["user:inference"],"rateLimitTier":"tier"}}`
+	claude := `{"claudeAiOauth":{"accessToken":"sk-ant-oat01-local","refreshToken":"sk-ant-ort01-refresh","expiresAt":1796979540946,"refreshTokenExpiresAt":1797898371946,"scopes":["user:inference"],"rateLimitTier":"tier"}}`
 	importForTest(t, dir, "c1", "codex", codex)
 	importForTest(t, dir, "c2", "claude", claude)
 	if err := ImportCredentials(t.Context(), dir, "c2", "claude", strings.NewReader(`null`)); err == nil {
@@ -56,8 +56,8 @@ func TestImportKeepsLegacyShapesAndIsolatesAccounts(t *testing.T) {
 	if p := CredentialProblem(dir, "c1", codexSpec); p != "" {
 		t.Fatalf("valid Codex credentials unavailable: %s", p)
 	}
-	if p := CredentialProblem(dir, "c2", claudeSpec); !strings.Contains(p, "Claude Console API key") {
-		t.Fatalf("Claude OAuth-only record did not report unsupported inference: %s", p)
+	if p := CredentialProblem(dir, "c2", claudeSpec); p != "" {
+		t.Fatalf("valid Claude OAuth rejected: %s", p)
 	}
 	for path, mode := range map[string]os.FileMode{"credentials.json": 0o600, "c1/auth.json": 0o600, "c2/.credentials.json": 0o600, "c1": 0o700, "c2": 0o700} {
 		if info, err := os.Stat(filepath.Join(dir, path)); err != nil || info.Mode().Perm() != mode {
@@ -139,6 +139,75 @@ func TestNativeCodexRefreshIsStoredBeforeInference(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("got %d HTTP calls", calls)
+	}
+}
+
+const staleClaude = `{"extra":42,"claudeAiOauth":{"accessToken":"sk-ant-oat01-old","refreshToken":"sk-ant-ort01-old","expiresAt":1,"scopes":["user:inference"],"subscriptionType":"pro"}}`
+
+func TestClaudeOAuthRotationAndNoRefresh(t *testing.T) {
+	dir := t.TempDir()
+	importForTest(t, dir, "a", "claude", staleClaude)
+	client := NewHTTPClient()
+	refreshes := 0
+	want := "sk-ant-oat01-old"
+	client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == claudeTokenURL {
+			refreshes++
+			var grant map[string]string
+			if json.NewDecoder(r.Body).Decode(&grant) != nil || grant["client_id"] != claudeClientID ||
+				grant["refresh_token"] != "sk-ant-ort01-old" || grant["grant_type"] != "refresh_token" {
+				t.Fatal("invalid refresh grant")
+			}
+			return replyHTTP(200, `{"access_token":"sk-ant-oat01-new","refresh_token":"sk-ant-ort01-new","expires_in":3600}`)
+		}
+		if r.URL.String() != claudeURL || r.Header.Get("Authorization") != "Bearer "+want ||
+			r.Header.Get("anthropic-beta") != "oauth-2025-04-20" || r.Header.Get("x-api-key") != "" {
+			t.Fatal("unexpected Claude OAuth request")
+		}
+		raw := credentialBytes(t, dir, "a/.credentials.json")
+		if refreshes == 0 {
+			if string(raw) != staleClaude {
+				t.Fatal("--no-refresh modified credentials")
+			}
+		} else {
+			a, err := parseClaudeAuth(raw)
+			if err != nil || a.OAuth.Access != want || a.OAuth.Refresh != "sk-ant-ort01-new" || a.needsRefresh() ||
+				!bytes.Contains(raw, []byte(`"subscriptionType":"pro"`)) || !bytes.Contains(raw, []byte(`"extra":42`)) {
+				t.Fatal("rotation not committed before inference or lost metadata")
+			}
+		}
+		return replyHTTP(200, `{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"OK"}]}`)
+	})
+	for _, noRefresh := range []bool{true, false, false} {
+		if !noRefresh {
+			want = "sk-ant-oat01-new"
+		}
+		reply, _, err := RunNative(t.Context(), client, dir, "a", "claude", Params{Model: "haiku", Prompt: "OK", NoRefresh: noRefresh})
+		if err != nil || reply != "OK" {
+			t.Fatalf("Claude OAuth request failed: %v", err)
+		}
+	}
+	if refreshes != 1 {
+		t.Fatalf("refresh count: %d", refreshes)
+	}
+}
+
+func TestClaudeOAuthInvalidGrantStopsRetries(t *testing.T) {
+	dir := t.TempDir()
+	importForTest(t, dir, "a", "claude", staleClaude)
+	client := NewHTTPClient()
+	calls := 0
+	client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return replyHTTP(400, `{"error":"invalid_grant","message":"sensitive"}`)
+	})
+	for range 2 {
+		if _, _, err := RunNative(t.Context(), client, dir, "a", "claude", Params{}); err != errClaudeReimport {
+			t.Fatalf("unexpected rejection: %v", err)
+		}
+	}
+	if calls != 1 || CredentialProblem(dir, "a", claudeSpec) == "" {
+		t.Fatal("rejected grant remains active")
 	}
 }
 

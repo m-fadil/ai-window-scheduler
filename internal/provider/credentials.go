@@ -194,7 +194,7 @@ func validateOperationalCredentials(name string, raw json.RawMessage) error {
 		_, err := parseCodexAuth(raw)
 		return err
 	case claudeSpec.Name:
-		_, err := claudeAPIKey(raw)
+		_, err := parseClaudeAuth(raw)
 		return err
 	case customSpec.Name:
 		_, err := parseCustom(raw)
@@ -319,7 +319,7 @@ func (a *LockedAccountCredentials) Remove(name string) error {
 }
 
 // ImportCredentials archives the original JSON bytes in the account folder.
-// Unlike operator commands, it permits Claude Code OAuth for legacy imports.
+// Legacy Claude archives can contain incomplete, non-operational credentials.
 func ImportCredentials(ctx context.Context, dir, id, name string, input io.Reader) error {
 	if _, err := accountCredentialPath(id, name); err != nil {
 		return err

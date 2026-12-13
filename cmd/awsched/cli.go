@@ -27,28 +27,276 @@ func usageError(format string, args ...any) error {
 
 type commandHelp struct{ name, summary, syntax, details string }
 
+const (
+	registeredIDHelp = `Arguments:
+  ID                    Registered account ID (see awsched account list).`
+
+	credentialHelp = `  --credentials FILE|-  Read private credential JSON from a file or - for stdin.`
+
+	credentialFormats = `Credential JSON by provider:
+  codex    Codex auth.json, an OpenAI key (api_key or OPENAI_API_KEY),
+           or a Sign in with ChatGPT plan-use grant.
+  claude   Claude Code OAuth (~/.claude/.credentials.json with user:inference)
+           or a Claude Console API key (api_key or ANTHROPIC_API_KEY).
+  custom   An OpenAI-compatible gateway's base_url, model and api_key.`
+
+	effortHelp = `off, none, minimal, low, medium, high or xhigh.
+                        Use off to omit the reasoning parameter.`
+
+	jsonHelp = `  --json                Print JSON instead of text.`
+)
+
 var commands = [...]commandHelp{
-	{"status", "Show scheduler and account status", "[ID] [--json]", "Local diagnostics only; does not contact providers. An unhealthy account does not make the report fail."},
-	{"account", "Manage provider accounts", "COMMAND", ""},
-	{"account add", "Register an account and import its credentials", "ID --provider NAME --credentials FILE|- [--model MODEL] [--effort EFFORT] [--restart-pending]", "Providers: codex, claude, custom. Claude needs a Console API key. Set Codex effort to off to omit reasoning. Use --restart-pending to replace lost credentials for an unfinished registration.\n\nExamples:\n  awsched account add codex-1 --provider codex --credentials ./auth.json\n  docker compose exec -T scheduler awsched account add codex-1 --provider codex --credentials - < ./auth.json"},
-	{"account set", "Change a registered account's request settings", "ID [--model MODEL] [--effort EFFORT] [--prompt TEXT]", "Model overrides are for Codex and Claude. Effort is for Codex only. Pass --prompt='' to inherit the scheduler default."},
-	{"account credentials", "Manage stored credentials", "COMMAND", ""},
-	{"account credentials replace", "Replace credentials for an existing account", "ID --credentials FILE|-", "Use '-' to read credentials from stdin. The registered provider and run history do not change."},
-	{"account enable", "Enable a registered account", "ID", "Requires usable local credentials. Does not make a provider request."},
-	{"account disable", "Pause a registered account", "ID", "Keeps credentials and history. A request already in flight may finish."},
-	{"account test", "Send one real diagnostic request", "ID [--no-refresh]", "Uses the account even if disabled. May consume quota or incur charges. Does not change scheduled slots or history. --no-refresh uses existing credentials without rotating OAuth tokens."},
-	{"account delete", "Permanently remove a stopped scheduler's account", "ID --yes", "Stop the daemon first. Deletes local credentials, settings and history for this ID, not provider-side access or backups."},
-	{"schedule", "Inspect the schedule", "COMMAND", ""},
-	{"schedule preview", "Show upcoming slots without sending requests", "[--count N] [--json]", "Shows 5 slots by default (1–100), using the active schedule or stored settings when stopped."},
-	{"doctor", "Check the volume, SQLite, settings and local credentials", "", "Local checks only. Does not require a running daemon or call providers."},
-	{"backup", "Back up a stopped scheduler to a new private directory", "DIR", "Stop the scheduler first. Backup includes credentials. Choose a new directory outside DATA_DIR."},
-	{"restore", "Restore a backup into an empty DATA_DIR", "DIR", "Stop the scheduler first. Specify the source backup directory. Existing data is never overwritten."},
-	{"config", "View or change scheduler settings", "COMMAND", ""},
-	{"config show", "Show stored and active settings", "[--json]", "Sensitive settings are not printed. The active settings are absent when the scheduler is stopped."},
-	{"config set", "Validate and save scheduler settings", "[OPTIONS]", "Options:\n  --times HH:MM,HH:MM   Daily slot times (default 07:59,13:00)\n  --tz ZONE             IANA time zone (default Asia/Jakarta)\n  --catch-up SECONDS    Late-start window (default 60)\n  --timeout SECONDS     Provider request timeout (default 90)\n  --concurrency N       Parallel accounts (default 6)\n  --jitter SECONDS      Maximum start stagger (default 3)\n  --prompt TEXT         Default prompt\n  --effort EFFORT       Default effort for new Codex accounts\n  --webhook-file FILE|- Read the webhook URL from a file or stdin\n  --clear-webhook       Remove the webhook\n\nRestart a running scheduler to apply changes."},
-	{"history", "Show recent attempts for an account", "ID [--limit N] [--json]", "Shows the 20 latest attempts by default (limit: 1–200). Provider reply bodies are not displayed."},
-	{"serve", "Run the scheduler in the foreground", "[--json] [--log-replies]", "Press Ctrl+C to stop. --json selects structured logs. --log-replies includes private response excerpts in logs; disabled by default."},
-	{"healthcheck", "Check running scheduler health for automation", "", "Exit 0 if healthy and 1 if unhealthy. Does not contact providers."},
+	{"status", "Show scheduler and account status", "[ID] [--json]",
+		`Arguments:
+  ID                    Limit the report to one account (default: all accounts).
+
+Optional flags:
+` + jsonHelp + `
+
+Shows local state, model, effort and recent results without contacting providers.
+An unhealthy account does not make the report fail; use healthcheck for automation.
+
+Examples:
+  awsched status
+  awsched status codex-1 --json`},
+
+	{"account", "Manage provider accounts", "COMMAND",
+		`Examples:
+  awsched account list
+  awsched account add --help
+  awsched account disable codex-1`},
+
+	{"account list", "Print account IDs, one per line", "",
+		`Takes no arguments. Includes enabled, disabled and pending accounts.
+Prints nothing if there are no accounts. Use awsched status for details.
+
+Examples:
+  awsched account list`},
+
+	{"account add", "Register and enable an account", "ID --provider NAME --credentials FILE|- [--model MODEL] [--effort EFFORT] [--restart-pending]",
+		`Arguments:
+  ID                    Choose 1–64 lowercase ASCII letters, digits, '-' or '_'.
+                        Start with a letter or digit. Put the ID before flags.
+
+Required flags:
+  --provider NAME       codex, claude or custom.
+` + credentialHelp + `
+
+Optional flags:
+  --model MODEL         Model name without spaces. Defaults: gpt-6.2-sol (Codex)
+                        or claude-haiku-4-5 (Claude). For custom, set it in JSON.
+  --effort EFFORT       Codex only: ` + effortHelp + `
+                        Defaults to the scheduler setting (initially low).
+  --restart-pending     Use fresh credentials for a pending registration only.
+                        Keep the original provider, model and effort.
+
+` + credentialFormats + `
+
+To resume a failed import, retry with the same inputs. For an account already
+registered, use awsched account credentials replace instead.
+
+Examples:
+  awsched account add codex-1 --provider codex --credentials ./auth.json
+  awsched account add claude-1 --provider claude --credentials ~/.claude/.credentials.json
+  awsched account add gateway-1 --provider custom --credentials ./gateway.json
+  docker compose exec -T scheduler awsched account add codex-1 --provider codex --credentials - < ./auth.json`},
+
+	{"account set", "Change a registered account's request settings", "ID [--model MODEL] [--effort EFFORT] [--prompt TEXT]",
+		registeredIDHelp + `
+
+Flags (specify at least one; omitted settings stay unchanged):
+  --model MODEL         Model name without spaces, for Codex or Claude.
+                        For custom, replace the credentials JSON instead.
+  --effort EFFORT       Codex only: ` + effortHelp + `
+  --prompt TEXT         Override the scheduler prompt with nonblank text.
+                        Use --prompt='' to inherit the scheduler prompt again.
+
+Examples:
+  awsched account set codex-1 --model gpt-4.1 --effort off
+  awsched account set claude-1 --prompt "Reply only OK."
+  awsched account set claude-1 --prompt=''`},
+
+	{"account credentials", "Manage stored credentials", "COMMAND",
+		`Examples:
+  awsched account credentials replace --help
+  awsched account credentials replace codex-1 --credentials ./auth.json`},
+
+	{"account credentials replace", "Replace credentials for an existing account", "ID --credentials FILE|-",
+		registeredIDHelp + `
+
+Required flags:
+` + credentialHelp + `
+
+` + credentialFormats + `
+
+Use credentials for the registered provider. Settings and run history are kept.
+
+Examples:
+  awsched account credentials replace codex-1 --credentials ./auth.json
+  awsched account credentials replace claude-1 --credentials - < ~/.claude/.credentials.json`},
+
+	{"account enable", "Resume scheduled requests for an account", "ID",
+		registeredIDHelp + `
+
+Checks local credentials without sending a provider request.
+
+Examples:
+  awsched account enable codex-1`},
+
+	{"account disable", "Pause scheduled requests for an account", "ID",
+		registeredIDHelp + `
+
+Keeps credentials and history. A request already in flight may finish.
+
+Examples:
+  awsched account disable codex-1`},
+
+	{"account test", "Send one real diagnostic request", "ID [--no-refresh]",
+		registeredIDHelp + `
+
+Optional flags:
+  --no-refresh          Use existing OAuth tokens without refreshing them.
+                        By default the scheduler can refresh tokens as needed.
+
+Works even if the account is disabled. May consume quota or incur charges.
+Does not change scheduled slots or run history.
+
+Examples:
+  awsched account test codex-1
+  awsched account test claude-1 --no-refresh`},
+
+	{"account delete", "Permanently remove an account", "ID --yes",
+		`Arguments:
+  ID                    Account to remove, including a pending registration.
+
+Required flags:
+  --yes                 Confirm deletion of local credentials, settings and history.
+
+Stop the scheduler first. This does not revoke provider access or erase backups.
+
+Examples:
+  awsched account delete codex-1 --yes`},
+
+	{"schedule", "Inspect the schedule", "COMMAND",
+		`Use awsched config set to change slot times and the time zone.
+
+Examples:
+  awsched schedule preview --count 3`},
+
+	{"schedule preview", "Show upcoming slots without sending requests", "[--count N] [--json]",
+		`Optional flags:
+  --count N             Number of upcoming slots, 1–100 (default: 5).
+` + jsonHelp + `
+
+Uses the active schedule while running and the stored settings when stopped.
+
+Examples:
+  awsched schedule preview
+  awsched schedule preview --count 10 --json`},
+
+	{"doctor", "Check the volume, SQLite, settings and local credentials", "",
+		`Takes no arguments. Runs local checks even when the scheduler is stopped.
+Does not contact providers. Exits 1 if a check fails.
+
+Examples:
+  awsched doctor`},
+
+	{"backup", "Back up a stopped scheduler to a new private directory", "DIR",
+		`Arguments:
+  DIR                   New destination directory outside DATA_DIR.
+                        It must not already exist. Do not use symlinks.
+
+Stop the scheduler first. Keep the backup private; it includes credentials.
+
+Examples:
+  awsched backup ./scheduler-backup`},
+
+	{"restore", "Restore a backup into an empty DATA_DIR", "DIR",
+		`Arguments:
+  DIR                   Source directory created by awsched backup.
+                        Keep it separate from DATA_DIR. Do not use symlinks.
+
+Stop the scheduler first. DATA_DIR must be empty or absent (default: /data).
+Existing data is never overwritten.
+
+Examples:
+  DATA_DIR=./restored-data awsched restore ./scheduler-backup`},
+
+	{"config", "View or change scheduler settings", "COMMAND",
+		`Examples:
+  awsched config show
+  awsched config set --times 08:00,14:00 --tz UTC`},
+
+	{"config show", "Show stored and active settings", "[--json]",
+		`Optional flags:
+` + jsonHelp + `
+
+Shows whether a restart is required. Active settings are absent when stopped.
+The prompt is visible; the webhook URL is not.
+
+Examples:
+  awsched config show
+  awsched config show --json`},
+
+	{"config set", "Validate and save scheduler settings", "OPTION [OPTION ...]",
+		`Flags (specify at least one; omitted settings stay unchanged):
+  --times HH:MM,...     Comma-separated daily times in 24-hour format
+                        (default: 07:59,13:00).
+  --tz ZONE             IANA time zone such as UTC (default: Asia/Jakarta).
+  --catch-up SECONDS    Late-start window, 0 or more (default: 60).
+                        Set 0 to disable catch-up on restart.
+  --timeout SECONDS     Request deadline, at least 1 (default: 90).
+  --concurrency N       Maximum parallel accounts, at least 1 (default: 6).
+  --jitter SECONDS      Maximum start stagger, 0 or more (default: 3).
+  --prompt TEXT         Nonblank default prompt for accounts without an override
+                        (default: "Reply only OK. Do not use tools.").
+  --effort EFFORT       New Codex accounts only (default: low).
+                        Values: ` + effortHelp + `
+  --webhook-file FILE|- Read a failure notification URL from a file or - for stdin.
+                        Use HTTPS (HTTP only for loopback), no userinfo or fragment.
+  --clear-webhook       Remove the webhook (initially unset). Cannot be combined
+                        with --webhook-file.
+
+Environment variables can override the initial defaults. Use awsched config show
+to see current values. Restart a running scheduler to apply changes.
+
+Examples:
+  awsched config set --times 08:00,14:00 --tz UTC
+  awsched config set --timeout 60 --concurrency 4 --jitter 0
+  awsched config set --webhook-file - < ./webhook-url.txt`},
+
+	{"history", "Show recent attempts for an account", "ID [--limit N] [--json]",
+		`Arguments:
+  ID                    Account whose attempts to show (see awsched account list).
+
+Optional flags:
+  --limit N             Maximum number of recent attempts, 1–200 (default: 20).
+` + jsonHelp + `
+
+Provider reply bodies are not displayed.
+
+Examples:
+  awsched history codex-1
+  awsched history codex-1 --limit 5 --json`},
+
+	{"serve", "Run the scheduler in the foreground", "[--json] [--log-replies]",
+		`Optional flags:
+  --json                Write structured JSON logs instead of text to stderr.
+  --log-replies         Include private response excerpts in logs (default: off).
+
+Uses DATA_DIR (default: /data). Press Ctrl+C to stop.
+
+Examples:
+  awsched serve
+  DATA_DIR=./data awsched serve --json`},
+
+	{"healthcheck", "Check running scheduler health for automation", "",
+		`Takes no arguments. Exits 0 if healthy and 1 if stopped or unhealthy.
+Does not contact providers. Use awsched doctor for offline checks.
+
+Examples:
+  awsched healthcheck`},
 }
 
 // version may be set at build time; local VCS builds can report their revision.
@@ -81,40 +329,46 @@ func binaryVersion() string {
 	return "dev"
 }
 
-func (c cli) help(w io.Writer, cmd string) {
+func (d commandHelp) help(w io.Writer) {
 	prefix := ""
-	if cmd == "" {
-		fmt.Fprintln(w, "awsched schedules one lightweight request per account per slot.\n\nUsage: awsched COMMAND [OPTIONS]\n\nCommands:")
+	if d.name == "" {
+		fmt.Fprintln(w, "awsched schedules one lightweight request per account per slot.\n\nUsage: awsched COMMAND [ARGUMENTS] [OPTIONS]")
 	} else {
-		for _, d := range commands {
-			if d.name != cmd {
-				continue
-			}
-			fmt.Fprintf(w, "%s\n\nUsage: awsched %s", d.summary, d.name)
-			if d.syntax != "" {
-				fmt.Fprintf(w, " %s", d.syntax)
-			}
-			fmt.Fprintln(w)
-			if d.details != "" {
-				fmt.Fprintf(w, "\n%s\n", d.details)
-			}
-			if d.syntax != "COMMAND" {
-				return
-			}
-			fmt.Fprintln(w, "\nCommands:")
-			prefix = cmd + " "
-			break
+		fmt.Fprintf(w, "%s\n\nUsage: awsched %s", d.summary, d.name)
+		if d.syntax != "" {
+			fmt.Fprintf(w, " %s", d.syntax)
+		}
+		fmt.Fprintln(w)
+		if d.syntax != "COMMAND" {
+			fmt.Fprintf(w, "\n%s\n", d.details)
+			return
+		}
+		prefix = d.name + " "
+	}
+	fmt.Fprintln(w, "\nCommands:")
+	for _, sub := range commands {
+		if name, ok := strings.CutPrefix(sub.name, prefix); ok && !strings.ContainsRune(name, ' ') {
+			fmt.Fprintf(w, "  %-13s %s\n", name, sub.summary)
 		}
 	}
-	for _, d := range commands {
-		if name, ok := strings.CutPrefix(d.name, prefix); ok && !strings.ContainsRune(name, ' ') {
-			fmt.Fprintf(w, "  %-13s %s\n", name, d.summary)
-		}
+	if d.name == "" {
+		fmt.Fprintln(w, `
+Options:
+  -h, --help    Show help for the current command.
+  --version     Print the version.
+
+DATA_DIR selects the data directory (default: /data). Use the same directory
+for the scheduler and the CLI.
+
+Examples:
+  awsched account add --help
+  awsched help config set
+  awsched account list
+  awsched status --json`)
+	} else {
+		fmt.Fprintf(w, "\n%s\n", d.details)
 	}
-	if cmd == "" {
-		fmt.Fprintln(w, "  --version     Print the version")
-		fmt.Fprintln(w, "\nUse awsched COMMAND --help for examples. DATA_DIR selects the data directory (default /data).")
-	}
+	fmt.Fprintf(w, "\nUse awsched %sCOMMAND --help for arguments, options and examples.\n", prefix)
 }
 
 func (c cli) flags(name string) *flag.FlagSet {
@@ -176,7 +430,7 @@ func (c cli) commandLock(command string) (*os.File, error) {
 
 func (c cli) run(args []string) int {
 	if len(args) == 0 || helpOnly(args) {
-		c.help(c.out, "")
+		commandHelp{}.help(c.out)
 		return 0
 	}
 	if len(args) == 1 && args[0] == "--version" {
@@ -187,7 +441,7 @@ func (c cli) run(args []string) int {
 	if help {
 		args = args[1:]
 		if len(args) == 0 {
-			c.help(c.out, "")
+			commandHelp{}.help(c.out)
 			return 0
 		}
 	}
@@ -197,7 +451,7 @@ func (c cli) run(args []string) int {
 		return 2
 	}
 	if (help && len(rest) == 0) || (!help && (helpOnly(rest) || (cmd.syntax == "COMMAND" && len(rest) == 0))) {
-		c.help(c.out, cmd.name)
+		cmd.help(c.out)
 		return 0
 	}
 	var err error
@@ -215,6 +469,8 @@ func (c cli) run(args []string) int {
 		switch cmd.name {
 		case "status":
 			err = c.status(rest)
+		case "account list":
+			err = c.accountList()
 		case "account add":
 			err = c.accountAdd(rest)
 		case "account set":
@@ -262,7 +518,7 @@ func (c cli) run(args []string) int {
 		return 0
 	}
 	if errors.Is(err, flag.ErrHelp) {
-		c.help(c.out, cmd.name)
+		cmd.help(c.out)
 		return 0
 	}
 	fmt.Fprintf(c.errOut, "awsched %s: %v\n", cmd.name, err)

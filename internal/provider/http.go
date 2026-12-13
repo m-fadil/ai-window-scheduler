@@ -34,21 +34,27 @@ func NewHTTPClient() *http.Client {
 
 // CredentialProblem checks local credential availability without spending quota.
 func CredentialProblem(dataDir, id string, spec *Spec) string {
+	_, problem := InspectCredentials(dataDir, id, spec)
+	return problem
+}
+
+// InspectCredentials also returns the model when it is stored in the credential file.
+func InspectCredentials(dataDir, id string, spec *Spec) (model, problem string) {
 	raw, err := readCredential(dataDir, id, spec.Name)
-	if err == nil {
-		switch spec.Name {
-		case "codex":
-			_, err = parseCodexAuth(raw)
-		case "claude":
-			_, err = claudeAPIKey(raw)
-		case "custom":
-			_, err = parseCustom(raw)
-		}
-	}
 	if err != nil {
-		return err.Error()
+		return "", err.Error()
 	}
-	return ""
+	if spec.Name == customSpec.Name {
+		cfg, err := parseCustom(raw)
+		if err != nil {
+			return "", err.Error()
+		}
+		return cfg.Model, ""
+	}
+	if err := validateOperationalCredentials(spec.Name, raw); err != nil {
+		return "", err.Error()
+	}
+	return "", ""
 }
 
 // RunNative sends at most one inference request. Any refresh is stored durably
@@ -67,7 +73,7 @@ func RunNative(ctx context.Context, client *http.Client, dir, id, name string, p
 	case "codex":
 		return runCodex(ctx, client, dir, id, raw, p)
 	case "claude":
-		return runClaude(ctx, client, raw, p)
+		return runClaude(ctx, client, dir, id, raw, p)
 	case "custom":
 		return runCustom(ctx, client, raw, p.Prompt)
 	default:

@@ -179,7 +179,7 @@ func refreshCodex(ctx context.Context, client *http.Client, raw map[string]json.
 	payload, _ := json.Marshal(map[string]string{
 		"grant_type": "refresh_token", "client_id": codexClientID, "refresh_token": tokens.RefreshToken,
 	})
-	body, err := postRefresh(ctx, client, codexTokenURL, "application/json", bytes.NewReader(payload))
+	body, err := postRefresh(ctx, client, codexTokenURL, "application/json", bytes.NewReader(payload), errCodexReimport)
 	if err != nil {
 		return tokens, fmt.Errorf("Codex token refresh: %w", err)
 	}
@@ -212,7 +212,7 @@ func refreshChatGPT(ctx context.Context, client *http.Client, raw map[string]jso
 		"grant_type": {"refresh_token"}, "client_id": {a.ClientID},
 		"refresh_token": {a.RefreshToken}, "resource": {openAIResource},
 	}
-	body, err := postRefresh(ctx, client, openAITokenURL, "application/x-www-form-urlencoded", strings.NewReader(values.Encode()))
+	body, err := postRefresh(ctx, client, openAITokenURL, "application/x-www-form-urlencoded", strings.NewReader(values.Encode()), errCodexReimport)
 	if err != nil {
 		return a, fmt.Errorf("ChatGPT token refresh: %w", err)
 	}
@@ -241,7 +241,7 @@ func refreshChatGPT(ctx context.Context, client *http.Client, raw map[string]jso
 	return a, nil
 }
 
-func postRefresh(ctx context.Context, client *http.Client, endpoint, contentType string, input io.Reader) (io.ReadCloser, error) {
+func postRefresh(ctx context.Context, client *http.Client, endpoint, contentType string, input io.Reader, rejected error) (io.ReadCloser, error) {
 	res, err := sendPost(ctx, client, endpoint, contentType, input, nil)
 	if err != nil {
 		return nil, err
@@ -263,7 +263,7 @@ func postRefresh(ctx context.Context, client *http.Client, endpoint, contentType
 			}
 			switch code {
 			case "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused":
-				return nil, errCodexReimport
+				return nil, rejected
 			}
 		}
 	}

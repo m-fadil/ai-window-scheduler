@@ -73,7 +73,7 @@ To label a build, pass `--build-arg VERSION=YOUR_VERSION` and inspect it with `d
 | `codex` | `api_key` or `OPENAI_API_KEY` in a JSON object | OpenAI Responses API; API billing applies. |
 | `codex` | A Codex `auth.json` with ChatGPT access and refresh tokens and an account ID | ChatGPT Codex backend. This is not a public API and may change. |
 | `codex` | An existing [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) grant with the plan-use scope `chatgpt.tokens.use.direct` | OpenAI Responses API using the ChatGPT grant. |
-| `claude` | A Claude Console key as `api_key` or `ANTHROPIC_API_KEY` in a JSON object | Anthropic Messages API; separate from Claude subscription usage. Claude Code OAuth is not accepted for inference. |
+| `claude` | Claude Code `~/.claude/.credentials.json` (`claudeAiOauth` with `user:inference`) or a Claude Console key as `api_key` or `ANTHROPIC_API_KEY` | Anthropic Messages API. An explicit Console key takes precedence and uses separate API billing. OAuth access depends on provider policy and account permissions. |
 | `custom` | `base_url`, `model`, and `api_key` | An OpenAI-compatible Chat Completions gateway. |
 
 The scheduler does not issue credentials or run an interactive login. For an OpenAI API key, an example `auth.json` is `{"api_key":"sk-REPLACE_ME"}`. Replace placeholders only in a private local file. Provider credential field names in the table are **JSON keys**, not environment variables read by the scheduler. The built-in models for new `codex` and `claude` accounts are `gpt-6.2-sol` and `claude-haiku-4-5`, respectively. Override the model if it is unavailable to your account. For models that do not accept a reasoning parameter, set `--effort off` when adding or editing the Codex account.
@@ -94,7 +94,15 @@ For a custom gateway, save a private `custom-credentials.json`:
 
 The scheduler appends `/chat/completions` to `base_url` and sends the key as a bearer token. Use HTTPS unless you operate a trusted private endpoint. Do not include userinfo, a query, or a fragment in `base_url`. Provider redirects are not followed. To change a custom model or key, replace the credential file for that account through the CLI.
 
-Keep `DATA_DIR`, source files and backups private. The scheduler creates account directories with mode `0700` and writes credentials atomically with mode `0600`. For Codex OAuth, refreshed tokens are saved to the scheduler's account file, not to the host file you originally imported. Do not share the same rotating session with another account ID or CLI. If a refresh token is permanently rejected, reauthenticate with the provider and replace the account's credentials.
+Import a dedicated Claude Code session from the host into a running container:
+
+```sh
+podman exec -i awsched awsched account add claude-1 --provider claude \
+  --credentials - < ~/.claude/.credentials.json
+podman exec awsched awsched status claude-1
+```
+
+Keep `DATA_DIR`, source files and backups private. The scheduler creates account directories with mode `0700` and writes credentials atomically with mode `0600`. For Codex and Claude OAuth, refreshed tokens are saved to the scheduler's account file, not to the host file you originally imported. Do not share the same rotating session with another account ID or CLI. If a refresh token is permanently rejected, reauthenticate with the provider and replace the account's credentials.
 
 New scheduled requests store outcome metadata, not reply text. Existing history and backups can still contain old reply bodies. Only `serve --log-replies` logs excerpts (up to 1,000 characters); keep debug logs private. Stored prompts and webhook URLs are sensitive data in SQLite. Store your data directory outside the checkout.
 
@@ -109,7 +117,8 @@ The examples below use `awsched` on `PATH`; use `./awsched` for a binary built i
 | `awsched serve [--json] [--log-replies]` | Run in the foreground. Use structured JSON logs or explicitly opt in to private reply excerpts. |
 | `awsched doctor` | Check local permissions, database integrity, settings and credentials without sending requests. Works when stopped. |
 | `awsched schedule preview [--count N] [--json]` | Show 1–100 upcoming slots (default 5). Uses the active schedule, otherwise stored settings or defaults. |
-| `awsched status [ID] [--json]` | Show daemon state, the next active slot, local credential status, and recent outcomes. A report can succeed even if an account is unhealthy. |
+| `awsched status [ID] [--json]` | Show daemon state, next active slot, and each account's model, effort, local credential status and recent outcomes. A report can succeed even if an account is unhealthy. |
+| `awsched account list` | Print all account IDs in sorted order, one per line, including disabled and pending accounts. |
 | `awsched account add ID --provider NAME --credentials FILE` | Register and enable an account after storing validated credentials. Accepts `-` for stdin. |
 | `awsched account credentials replace ID --credentials FILE` | Replace credentials without changing provider, account settings, or history. Accepts `-` for stdin. |
 | `awsched account set ID [--model MODEL] [--effort EFFORT] [--prompt TEXT]` | Edit request settings. Model overrides apply to Codex and Claude; effort applies only to Codex. Use `--prompt=''` to inherit the scheduler prompt. |
@@ -207,8 +216,7 @@ docker compose run --rm --no-deps -T scheduler account credentials replace codex
   --credentials - < ./auth.json
 ```
 
-Use a Claude Console API key rather than re-importing an OAuth-only Claude Code
-file. Replace any old no-argument daemon invocations with `awsched serve`.
+Replace any old no-argument daemon invocations with `awsched serve`.
 
 ## Development and testing
 
