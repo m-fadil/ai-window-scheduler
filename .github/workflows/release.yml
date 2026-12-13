@@ -6,6 +6,11 @@ on:
 
 permissions:
   contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -17,12 +22,20 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: ${{ !env.ACT }}
+      - name: Set release image tag
+        id: image
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
+          # Docker tags do not allow SemVer's build metadata separator.
+          tag=${GITHUB_REF_NAME//+/_}
+          [[ ${#tag} -le 128 ]]
+          echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}:$tag" >> "$GITHUB_OUTPUT"
       - name: Build Linux binaries and checksums
         env:
           CGO_ENABLED: '0'
           GOOS: linux
         run: |
-          [[ $GITHUB_REF_NAME =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]
           mkdir dist
           for arch in amd64 arm64; do
             GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=$GITHUB_REF_NAME" \
@@ -31,7 +44,52 @@ jobs:
           cd dist
           [[ $(./awsched-linux-amd64 --version) == "awsched $GITHUB_REF_NAME" ]]
           sha256sum awsched-linux-* > SHA256SUMS
+      - name: Check for an existing image in GHCR
+        id: existing
+        if: ${{ !env.ACT }}
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          # Do not overwrite a version on retry: that would leave its old
+          # manifest untagged. Treat other lookup failures as errors.
+          if result=$(docker manifest inspect "$IMAGE" 2>&1); then
+            docker pull --platform linux/amd64 "$IMAGE"
+            revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")
+            if [[ $revision != "$GITHUB_SHA" ]]; then
+              echo "Image version already exists for a different revision: $IMAGE" >&2
+              exit 1
+            fi
+            echo "Image already published: $IMAGE"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [[ $result != "no such manifest: $IMAGE" && $result != *"manifest unknown"* ]]; then
+            printf '%s\n' "$result" >&2
+            exit 1
+          fi
+
+      - name: Build and smoke-test release image
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          # Build one manifest, without Buildx attestation manifests or a
+          # separately exported registry cache.
+          docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
+            --build-arg "VERSION=$GITHUB_REF_NAME" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --tag "$IMAGE" .
+          [[ $(docker run --rm --network none "$IMAGE" --version) == "awsched $GITHUB_REF_NAME" ]]
+      - name: Push versioned image to GHCR
+        if: ${{ !env.ACT && steps.existing.outputs.skip != 'true' }}
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: docker push "$IMAGE"
       - name: Publish release
+        if: ${{ !env.ACT }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/awsched-linux-* dist/SHA256SUMS
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag dist/awsched-linux-* dist/SHA256SUMS

@@ -235,6 +235,10 @@ bash scripts/docker-smoke.sh
 
 The Docker smoke test requires Compose v2 and `jq`. It recreates an isolated, network-disabled deployment and checks persistence. Version tags such as `v1.0.0` trigger a GitHub release with `awsched-linux-amd64`, `awsched-linux-arm64` and `SHA256SUMS`. Verify downloads with `sha256sum -c SHA256SUMS` in the release directory.
 
+The same workflow publishes a `linux/amd64` image, for example `ghcr.io/m-fadil/ai-window-scheduler:v1.0.0`. Docker image tags replace `+` in a version with `_`. The workflow publishes only the version tag, without `latest`, a registry build cache, or separate attestation manifests. A retry reuses an image already published for the same revision. To pull without credentials, make the package public in GitHub package settings.
+
+Create annotated release tags using the corresponding entry from [CHANGELOG.md](CHANGELOG.md). The tag annotation becomes the GitHub Release description.
+
 ## Contributing
 
 Fork the repository, create a branch, and open a pull request that explains the
