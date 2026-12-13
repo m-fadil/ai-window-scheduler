@@ -54,7 +54,7 @@ var commands = [...]commandHelp{
 Optional flags:
 ` + jsonHelp + `
 
-Shows local state, model, effort and recent results without contacting providers.
+Shows label, local state, model, effort and recent results without contacting providers.
 An unhealthy account does not make the report fail; use healthcheck for automation.
 
 Examples:
@@ -74,7 +74,7 @@ Prints nothing if there are no accounts. Use awsched status for details.
 Examples:
   awsched account list`},
 
-	{"account add", "Register and enable an account", "ID --provider NAME --credentials FILE|- [--model MODEL] [--effort EFFORT] [--restart-pending]",
+	{"account add", "Register and enable an account", "ID --provider NAME --credentials FILE|- [--label TEXT] [--model MODEL] [--effort EFFORT] [--restart-pending]",
 		`Arguments:
   ID                    Choose 1–64 lowercase ASCII letters, digits, '-' or '_'.
                         Start with a letter or digit. Put the ID before flags.
@@ -84,12 +84,13 @@ Required flags:
 ` + credentialHelp + `
 
 Optional flags:
+  --label TEXT          Single-line display name for status (default: unset).
   --model MODEL         Model name without spaces. Defaults: gpt-6.2-sol (Codex)
                         or claude-haiku-4-5 (Claude). For custom, set it in JSON.
   --effort EFFORT       Codex only: ` + effortHelp + `
                         Defaults to the scheduler setting (initially low).
   --restart-pending     Use fresh credentials for a pending registration only.
-                        Keep the original provider, model and effort.
+                        Keep the original provider, label, model and effort.
 
 ` + credentialFormats + `
 
@@ -97,15 +98,16 @@ To resume a failed import, retry with the same inputs. For an account already
 registered, use awsched account credentials replace instead.
 
 Examples:
-  awsched account add codex-1 --provider codex --credentials ./auth.json
+  awsched account add codex-1 --provider codex --credentials ./auth.json --label "Work"
   awsched account add claude-1 --provider claude --credentials ~/.claude/.credentials.json
   awsched account add gateway-1 --provider custom --credentials ./gateway.json
   docker compose exec -T scheduler awsched account add codex-1 --provider codex --credentials - < ./auth.json`},
 
-	{"account set", "Change a registered account's request settings", "ID [--model MODEL] [--effort EFFORT] [--prompt TEXT]",
+	{"account set", "Change a registered account's label or request settings", "ID [--label TEXT] [--model MODEL] [--effort EFFORT] [--prompt TEXT]",
 		registeredIDHelp + `
 
 Flags (specify at least one; omitted settings stay unchanged):
+  --label TEXT          Single-line name shown in status. Use --label='' to clear.
   --model MODEL         Model name without spaces, for Codex or Claude.
                         For custom, replace the credentials JSON instead.
   --effort EFFORT       Codex only: ` + effortHelp + `
@@ -113,6 +115,7 @@ Flags (specify at least one; omitted settings stay unchanged):
                         Use --prompt='' to inherit the scheduler prompt again.
 
 Examples:
+  awsched account set codex-1 --label "Work account"
   awsched account set codex-1 --model gpt-4.1 --effort off
   awsched account set claude-1 --prompt "Reply only OK."
   awsched account set claude-1 --prompt=''`},

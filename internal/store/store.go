@@ -22,7 +22,24 @@ func ValidID(s string) bool { return idPattern.MatchString(s) }
 
 var ErrNotFound = errors.New("not found")
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db             *sql.DB
+	legacyAccounts bool
+}
+
+const hasLabelQuery = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('accounts') WHERE name='label')`
+
+// Read-only commands and backup inspection must work before the first writable open.
+func (s *Store) detectAccountSchema() error {
+	return s.db.QueryRow("SELECT NOT (" + hasLabelQuery + ")").Scan(&s.legacyAccounts)
+}
+
+func (s *Store) labelColumn() string {
+	if s.legacyAccounts {
+		return "''"
+	}
+	return "label"
+}
 
 // Open opens (creating if needed) the database at path.
 func Open(path string, readOnly bool) (*Store, error) {
@@ -42,11 +59,14 @@ func Open(path string, readOnly bool) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if !readOnly {
-		if err := s.migrate(); err != nil {
-			db.Close()
-			return nil, err
-		}
+	if readOnly {
+		err = s.detectAccountSchema()
+	} else {
+		err = s.migrate()
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
 	if _, err := db.Exec("SELECT 1 FROM accounts LIMIT 1"); err != nil {
 		db.Close()
@@ -58,11 +78,17 @@ func Open(path string, readOnly bool) (*Store, error) {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate() error {
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
   model TEXT NOT NULL,
   effort TEXT NOT NULL,
   prompt TEXT NOT NULL DEFAULT '',
@@ -100,7 +126,19 @@ CREATE TABLE IF NOT EXISTS runs (
   tail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS runs_account ON runs(account_id, id DESC);`)
-	return err
+	if err != nil {
+		return err
+	}
+	var hasLabel bool
+	if err := tx.QueryRow(hasLabelQuery).Scan(&hasLabel); err != nil {
+		return err
+	}
+	if !hasLabel {
+		if _, err := tx.Exec("ALTER TABLE accounts ADD COLUMN label TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ---- accounts ----
@@ -108,6 +146,7 @@ CREATE INDEX IF NOT EXISTS runs_account ON runs(account_id, id DESC);`)
 type Account struct {
 	ID        string
 	Provider  string
+	Label     string
 	Model     string
 	Effort    string
 	Prompt    string // empty = use the global default
@@ -119,7 +158,7 @@ func scanAccount(row interface{ Scan(...any) error }) (Account, error) {
 	var a Account
 	var created string
 	var enabled int
-	if err := row.Scan(&a.ID, &a.Provider, &a.Model, &a.Effort, &a.Prompt, &enabled, &created); err != nil {
+	if err := row.Scan(&a.ID, &a.Provider, &a.Model, &a.Effort, &a.Prompt, &enabled, &created, &a.Label); err != nil {
 		return a, err
 	}
 	a.Enabled = enabled != 0
@@ -130,7 +169,7 @@ func scanAccount(row interface{ Scan(...any) error }) (Account, error) {
 const accountCols = "id,provider,model,effort,prompt,enabled,created_at"
 
 func (s *Store) ListAccounts() ([]Account, error) {
-	rows, err := s.db.Query("SELECT " + accountCols + " FROM accounts ORDER BY id")
+	rows, err := s.db.Query("SELECT " + accountCols + "," + s.labelColumn() + " FROM accounts ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +186,7 @@ func (s *Store) ListAccounts() ([]Account, error) {
 }
 
 func (s *Store) GetAccount(id string) (Account, error) {
-	a, err := scanAccount(s.db.QueryRow("SELECT "+accountCols+" FROM accounts WHERE id=?", id))
+	a, err := scanAccount(s.db.QueryRow("SELECT "+accountCols+","+s.labelColumn()+" FROM accounts WHERE id=?", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -163,8 +202,8 @@ func (s *Store) CreateAccount(a Account) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("INSERT INTO accounts("+accountCols+") VALUES(?,?,?,?,?,?,?)",
-		a.ID, a.Provider, a.Model, a.Effort, a.Prompt, b2i(a.Enabled), time.Now().UTC().Format(time.RFC3339)); err != nil {
+	if _, err := tx.Exec("INSERT INTO accounts("+accountCols+",label) VALUES(?,?,?,?,?,?,?,?)",
+		a.ID, a.Provider, a.Model, a.Effort, a.Prompt, b2i(a.Enabled), time.Now().UTC().Format(time.RFC3339), a.Label); err != nil {
 		return fmt.Errorf("create account: %w", err)
 	}
 	if _, err := tx.Exec("INSERT INTO state(account_id) VALUES(?)", a.ID); err != nil {
@@ -174,8 +213,8 @@ func (s *Store) CreateAccount(a Account) error {
 }
 
 func (s *Store) UpdateAccountSettings(a Account) error {
-	res, err := s.db.Exec("UPDATE accounts SET model=?, effort=?, prompt=? WHERE id=?",
-		a.Model, a.Effort, a.Prompt, a.ID)
+	res, err := s.db.Exec("UPDATE accounts SET model=?, effort=?, prompt=?, label=? WHERE id=?",
+		a.Model, a.Effort, a.Prompt, a.Label, a.ID)
 	if err != nil {
 		return err
 	}

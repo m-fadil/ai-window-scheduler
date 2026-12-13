@@ -27,6 +27,7 @@ type statusReport struct {
 
 type accountReport struct {
 	ID            string `json:"id"`
+	Label         string `json:"label,omitempty"`
 	Provider      string `json:"provider"`
 	Model         string `json:"model,omitempty"`
 	Effort        string `json:"effort,omitempty"`
@@ -114,7 +115,7 @@ func (c cli) readStatus(id string, now time.Time) (statusReport, error) {
 	}
 	for _, record := range accounts {
 		a, state := record.Account, record.State
-		item := accountReport{ID: a.ID, Provider: a.Provider, Model: a.Model, Effort: a.Effort, State: "enabled", Credentials: "available",
+		item := accountReport{ID: a.ID, Label: a.Label, Provider: a.Provider, Model: a.Model, Effort: a.Effort, State: "enabled", Credentials: "available",
 			LastSlot: state.LastSlot, SlotResult: result(state.SlotOK), LastRun: state.LastRunAt, RunResult: result(state.LastOK)}
 		if state.Running() {
 			item.LastRun = state.RunningStarted
@@ -181,9 +182,9 @@ func printStatus(w io.Writer, r statusReport) error {
 	}
 	fmt.Fprintln(w)
 	out := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(out, "ACCOUNT\tPROVIDER\tMODEL\tEFFORT\tSTATE\tCREDENTIALS\tLAST SLOT\tLAST RUN")
+	fmt.Fprintln(out, "ACCOUNT\tLABEL\tPROVIDER\tMODEL\tEFFORT\tSTATE\tCREDENTIALS\tLAST SLOT\tLAST RUN")
 	for _, a := range r.Accounts {
-		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.Provider,
+		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, statusCell(a.Label), a.Provider,
 			statusCell(a.Model), statusCell(a.Effort), a.State, a.Credentials,
 			withTime(a.SlotResult, a.LastSlot), withTime(a.RunResult, a.LastRun))
 	}

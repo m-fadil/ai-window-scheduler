@@ -55,6 +55,10 @@ func OpenBackup(path string) (*Store, error) {
 			return nil, errors.New("incompatible scheduler database in backup")
 		}
 	}
+	if err := s.detectAccountSchema(); err != nil {
+		s.Close()
+		return nil, err
+	}
 	var broken bool
 	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)").Scan(&broken); err != nil || broken {
 		s.Close()

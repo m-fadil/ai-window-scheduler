@@ -117,11 +117,11 @@ The examples below use `awsched` on `PATH`; use `./awsched` for a binary built i
 | `awsched serve [--json] [--log-replies]` | Run in the foreground. Use structured JSON logs or explicitly opt in to private reply excerpts. |
 | `awsched doctor` | Check local permissions, database integrity, settings and credentials without sending requests. Works when stopped. |
 | `awsched schedule preview [--count N] [--json]` | Show 1–100 upcoming slots (default 5). Uses the active schedule, otherwise stored settings or defaults. |
-| `awsched status [ID] [--json]` | Show daemon state, next active slot, and each account's model, effort, local credential status and recent outcomes. A report can succeed even if an account is unhealthy. |
+| `awsched status [ID] [--json]` | Show daemon state, next active slot, and each account's label, model, effort, local credential status and recent outcomes. A report can succeed even if an account is unhealthy. |
 | `awsched account list` | Print all account IDs in sorted order, one per line, including disabled and pending accounts. |
-| `awsched account add ID --provider NAME --credentials FILE` | Register and enable an account after storing validated credentials. Accepts `-` for stdin. |
+| `awsched account add ID --provider NAME --credentials FILE [--label TEXT]` | Register and enable an account after storing validated credentials. Accepts `-` for stdin. Use `--label "Work account"` to set a local display name. |
 | `awsched account credentials replace ID --credentials FILE` | Replace credentials without changing provider, account settings, or history. Accepts `-` for stdin. |
-| `awsched account set ID [--model MODEL] [--effort EFFORT] [--prompt TEXT]` | Edit request settings. Model overrides apply to Codex and Claude; effort applies only to Codex. Use `--prompt=''` to inherit the scheduler prompt. |
+| `awsched account set ID [--label TEXT] [--model MODEL] [--effort EFFORT] [--prompt TEXT]` | Edit the display label or request settings. Use `--label=''` to clear the label. Model overrides apply to Codex and Claude; effort applies only to Codex. Use `--prompt=''` to inherit the scheduler prompt. |
 | `awsched account enable ID` / `awsched account disable ID` | Enable or pause scheduling without deleting account data. An already-claimed request may finish. Re-enabling does not catch up slots from the pause. |
 | `awsched config show [--json]` / `awsched config set [OPTIONS]` | Inspect or update scheduler settings. |
 | `awsched account test ID [--no-refresh]` | Send one **billable** diagnostic request, even for a disabled account. Does not claim a slot or change history. Use `--no-refresh` to avoid exchanging or rotating OAuth tokens. |

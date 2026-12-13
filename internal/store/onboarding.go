@@ -35,8 +35,8 @@ func (s *Store) BeginOnboarding(a Account, digest [sha256.Size]byte, explicitMod
 		return err
 	}
 	if !restart {
-		res, err := tx.Exec("INSERT INTO accounts("+accountCols+") VALUES(?,?,?,?,?,0,?) ON CONFLICT(id) DO NOTHING",
-			a.ID, a.Provider, a.Model, a.Effort, a.Prompt, time.Now().UTC().Format(time.RFC3339))
+		res, err := tx.Exec("INSERT INTO accounts("+accountCols+",label) VALUES(?,?,?,?,?,0,?,?) ON CONFLICT(id) DO NOTHING",
+			a.ID, a.Provider, a.Model, a.Effort, a.Prompt, time.Now().UTC().Format(time.RFC3339), a.Label)
 		if err != nil {
 			return err
 		}
@@ -54,11 +54,11 @@ func (s *Store) BeginOnboarding(a Account, digest [sha256.Size]byte, explicitMod
 			return tx.Commit()
 		}
 	}
-	var name, model, effort string
+	var name, model, effort, label string
 	var original []byte
-	err = tx.QueryRow(`SELECT a.provider,a.model,a.effort,p.credential_digest
+	err = tx.QueryRow(`SELECT a.provider,a.model,a.effort,a.label,p.credential_digest
 FROM accounts a LEFT JOIN pending_accounts p ON a.id=p.account_id WHERE a.id=?`, a.ID).
-		Scan(&name, &model, &effort, &original)
+		Scan(&name, &model, &effort, &label, &original)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -68,7 +68,7 @@ FROM accounts a LEFT JOIN pending_accounts p ON a.id=p.account_id WHERE a.id=?`,
 	if original == nil {
 		return ErrAccountExists
 	}
-	if name != a.Provider || (explicitModel && model != a.Model) || (explicitEffort && effort != a.Effort) {
+	if name != a.Provider || (explicitModel && model != a.Model) || (explicitEffort && effort != a.Effort) || (a.Label != "" && a.Label != label) {
 		return ErrOnboardingMismatch
 	}
 	if bytes.Equal(original, digest[:]) {

@@ -97,7 +97,7 @@ func TestAccountListAndStatusRows(t *testing.T) {
 	}
 	const oauth = `{"claudeAiOauth":{"accessToken":"sk-ant-oat01-private","refreshToken":"sk-ant-ort01-private","expiresAt":1234567890000,"scopes":["user:inference"]}}`
 	requireCLI(t, dir, strings.Replace(oauth, "user:inference", "user:profile", 1), 1, "account", "add", "bad", "--provider", "claude", "--credentials", "-")
-	requireCLI(t, dir, oauth, 0, "account", "add", "z", "--provider", "claude", "--credentials", "-", "--model", "claude-test")
+	requireCLI(t, dir, oauth, 0, "account", "add", "z", "--provider", "claude", "--credentials", "-", "--model", "claude-test", "--label", "Work account")
 	requireCLI(t, dir, "", 0, "account", "disable", "z")
 	requireCLI(t, dir, `{"api_key":"sk-test"}`, 0, "account", "add", "a", "--provider", "codex", "--credentials", "-", "--model", "example", "--effort", "low")
 	requireCLI(t, dir, `{"api_key":"private","base_url":"https://example.org","model":"gateway"}`, 0, "account", "add", "b", "--provider", "custom", "--credentials", "-")
@@ -113,10 +113,22 @@ func TestAccountListAndStatusRows(t *testing.T) {
 		for line := range strings.SplitSeq(out, "\n") {
 			rows[strings.Join(strings.Fields(line), " ")] = true
 		}
-		if !rows["z claude claude-test - disabled available never never"] || (len(args) == 1 &&
-			(!rows["a codex example low enabled available never never"] || !rows["b custom gateway - enabled available never never"])) {
+		if !rows["z Work account claude claude-test - disabled available never never"] || (len(args) == 1 &&
+			(!rows["a - codex example low enabled available never never"] || !rows["b - custom gateway - enabled available never never"])) {
 			t.Fatalf("missing status row: %s", out)
 		}
+	}
+	requireCLI(t, dir, "", 0, "account", "set", "z", "--label", "Personal")
+	requireCLI(t, dir, "", 0, "account", "set", "z", "--model", "another-model")
+	requireCLI(t, dir, "", 2, "account", "set", "z", "--label", "bad\nrow")
+	var report statusReport
+	wire := requireCLI(t, dir, "", 0, "status", "z", "--json")
+	if err := json.Unmarshal([]byte(wire), &report); err != nil || len(report.Accounts) != 1 || report.Accounts[0].Label != "Personal" {
+		t.Fatalf("label not preserved: %s", wire)
+	}
+	requireCLI(t, dir, "", 0, "account", "set", "z", "--label=")
+	if got := requireCLI(t, dir, "", 0, "status", "z"); !strings.Contains(strings.Join(strings.Fields(got), " "), "z - claude another-model - disabled") {
+		t.Fatalf("clearing label changed account settings: %s", got)
 	}
 }
 

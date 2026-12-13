@@ -88,7 +88,7 @@ func (c cli) accountAdd(args []string) error {
 		case errors.Is(err, store.ErrNotFound):
 			return errors.New("--restart-pending requires an existing pending account; omit it to add a new account")
 		case errors.Is(err, store.ErrOnboardingMismatch):
-			return errors.New("pending with different inputs; use the original provider and omit --model and --effort or use their original values; use the exact original credentials or supply new credentials with --restart-pending")
+			return errors.New("pending with different inputs; use the original provider and omit --label, --model and --effort or use their original values; use the exact original credentials or supply new credentials with --restart-pending")
 		case err != nil:
 			return err
 		}
@@ -216,7 +216,7 @@ func (c cli) accountSet(args []string) error {
 		return usageError("expected only flags after account ID")
 	}
 	if f.NFlag() == 0 {
-		return usageError("specify --model, --effort or --prompt")
+		return usageError("specify --label, --model, --effort or --prompt")
 	}
 	err = c.withAccount(id, false, func(st *store.Store, _ *provider.LockedAccountCredentials) error {
 		a, err := registeredAccount(st, id)
@@ -236,11 +236,12 @@ func (c cli) accountSet(args []string) error {
 }
 
 type accountEdits struct {
-	model, effort, prompt string
-	hasModel, hasEffort   bool
+	model, effort, prompt, label string
+	hasModel, hasEffort          bool
 }
 
 func (o *accountEdits) flags(f *flag.FlagSet, allowPrompt bool) {
+	f.StringVar(&o.label, "label", "", "display label for status (empty to clear)")
 	f.StringVar(&o.model, "model", "", "model for Codex or Claude")
 	f.StringVar(&o.effort, "effort", "", "reasoning effort for Codex")
 	if allowPrompt {
@@ -249,7 +250,7 @@ func (o *accountEdits) flags(f *flag.FlagSet, allowPrompt bool) {
 }
 
 func (o *accountEdits) apply(f *flag.FlagSet, a *store.Account) error {
-	var hasPrompt bool
+	var hasPrompt, hasLabel bool
 	f.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "model":
@@ -258,8 +259,16 @@ func (o *accountEdits) apply(f *flag.FlagSet, a *store.Account) error {
 			o.hasEffort = true
 		case "prompt":
 			hasPrompt = true
+		case "label":
+			hasLabel = true
 		}
 	})
+	if hasLabel {
+		if strings.ContainsFunc(o.label, unicode.IsControl) {
+			return usageError("--label must be a single line without control characters")
+		}
+		a.Label = strings.TrimSpace(o.label)
+	}
 	if o.hasModel {
 		switch a.Provider {
 		case "custom":

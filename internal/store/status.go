@@ -30,7 +30,7 @@ func (s *Store) InspectAccounts(id string) ([]AccountStatus, error) {
 	if hasPending {
 		pending = "EXISTS (SELECT 1 FROM pending_accounts p WHERE p.account_id=a.id)"
 	}
-	query := `SELECT a.id,a.provider,a.model,a.effort,a.enabled<>0,
+	query := `SELECT a.id,a.provider,a.model,a.effort,a.enabled<>0,` + s.labelColumn() + `,
 COALESCE(s.schedule,''),COALESCE(s.tracking_since,''),COALESCE(s.last_slot,''),s.slot_ok,COALESCE(s.slot_error,''),
 COALESCE(s.last_success_slot,''),COALESCE(s.running_started_at,''),COALESCE(s.running_slot,''),
 COALESCE(s.last_run_at,''),s.last_ok,COALESCE(s.last_error,''),` + pending + `
@@ -50,7 +50,7 @@ FROM accounts a LEFT JOIN state s ON s.account_id=a.id`
 		var item AccountStatus
 		a, st := &item.Account, &item.State
 		var slotOK, lastOK sql.NullBool
-		if err := rows.Scan(&a.ID, &a.Provider, &a.Model, &a.Effort, &a.Enabled,
+		if err := rows.Scan(&a.ID, &a.Provider, &a.Model, &a.Effort, &a.Enabled, &a.Label,
 			&st.Schedule, &st.TrackingSince, &st.LastSlot, &slotOK, &st.SlotError,
 			&st.LastSuccessSlot, &st.RunningStarted, &st.RunningSlot, &st.LastRunAt,
 			&lastOK, &st.LastError, &item.Pending); err != nil {

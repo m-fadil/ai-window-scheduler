@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0
+
+### Account labels
+
+- Add an optional `--label` to `awsched account add` and `awsched account set` for any provider. Clear it with `awsched account set ID --label=''`.
+- See labels next to account IDs in `awsched status` and in `status --json`. `account list` still prints only IDs.
+- Labels stay local and are not sent to providers. Existing accounts start without labels. The database upgrades automatically on the first writable open.
+
+### Downloads
+
+- Linux `amd64` and `arm64` binaries with `SHA256SUMS`.
+- Versioned `linux/amd64` image: `ghcr.io/m-fadil/ai-window-scheduler:v0.3.0`. The `latest` tag follows the highest stable release.
+
 ## v0.2.0
 
 ### Claude OAuth
