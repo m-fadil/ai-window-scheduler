@@ -26,7 +26,7 @@ You need credentials for a [supported provider](#providers-and-credentials) and 
 
 ### Build and run on Linux
 
-Install **Go 1.27.4 or later** (see [`go.mod`](go.mod)) and make sure the host has a CA certificate bundle for HTTPS. No C compiler, external SQLite installation, or vendor CLI is required to build or run `awsched`.
+Install **Go 1.27.5 or later** (see [`go.mod`](go.mod)) and make sure the host has a CA certificate bundle for HTTPS. No C compiler, external SQLite installation, or vendor CLI is required to build or run `awsched`.
 
 ```sh
 go mod download
@@ -237,7 +237,7 @@ The Docker smoke test requires Compose v2 and `jq`. It recreates an isolated, ne
 
 The same workflow publishes a `linux/amd64` image, for example `ghcr.io/m-fadil/ai-window-scheduler:v1.0.0`. Docker image tags replace `+` in a version with `_`. The workflow publishes only the version tag, without `latest`, a registry build cache, or separate attestation manifests. A retry reuses an image already published for the same revision. To pull without credentials, make the package public in GitHub package settings.
 
-Create annotated release tags using the corresponding entry from [CHANGELOG.md](CHANGELOG.md). The tag annotation becomes the GitHub Release description.
+Create annotated release tags using the corresponding entry from [CHANGELOG.md](CHANGELOG.md) and `git tag --cleanup=verbatim` to preserve Markdown headings. The tag annotation becomes the GitHub Release description. Push the branch and release tag separately. If a tag push does not trigger the workflow, run `gh workflow run release.yml --ref main -f tag=vX.Y.Z` to publish that existing tag.
 
 ## Contributing
 
