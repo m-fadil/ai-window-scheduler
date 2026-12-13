@@ -102,4 +102,35 @@ jobs:
         if: ${{ !env.ACT }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$RELEASE_TAG" --verify-tag --notes-from-tag dist/awsched-linux-* dist/SHA256SUMS
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --notes-from-tag dist/awsched-linux-* dist/SHA256SUMS
+          fi
+
+  latest:
+    needs: release
+    runs-on: ubuntu-latest
+    concurrency: ghcr-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Point latest at the highest stable release without creating an image index
+        if: ${{ !env.ACT }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          # Resolve inside the lock so retries and concurrent releases cannot roll back latest.
+          version=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' \
+            | sort -V | tail -1)
+          [[ -n "$version" ]] || exit 0
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image:$version"
+          for tag in "$version" latest; do
+            docker buildx imagetools inspect --raw "$image:$tag" > "$tag.manifest"
+          done
+          sha256sum "$version.manifest" latest.manifest
+          cmp "$version.manifest" latest.manifest
